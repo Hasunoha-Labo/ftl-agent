@@ -1,0 +1,58 @@
+# ---- never uploaded: the game itself and other people's material ----
+# originals of FTL (proprietary)
+/game/
+# third-party release archives (Hyperspace, ftlman) and tools
+/dist/
+/tools/
+# third-party repositories (they have their own history)
+/src/
+# another project, kept here only for reference
+/reference/
+# the feasibility stage's scratch area (contains copies of the game)
+/work/
+
+# ---- build products and tables generated from the game binary ----
+/env/build/
+/env/vanilla/build/
+/env/vdev/build/
+/env/vanilla/third_party/lua-5.4.6/
+/env/vdev/third_party
+**/lua/types.lua
+**/lua/symbols.lua
+**/lua/stencil_*.mask
+
+# ---- run data: large, and it contains the game's text ----
+/env/runs/
+# second checkouts for work in parallel (just lane NAME), each with copies of the game files
+/env/lanes/
+/env/vanilla/runs/
+
+# ---- data extracted from the game (regenerate with data/tools/extract.py) ----
+/data/*.json
+/data/raw/
+# local static-prior bundles generated from data/*.json
+/data/priors/
+
+# ---- investigation scratch: the reports (research/*.md) are kept ----
+/research/A2/
+/research/C/
+/research/B5/compact/
+/research/B5/tables/
+/env/prof/*
+!/env/prof/*.c
+!/env/prof/*.py
+!/env/prof/*.jsonl
+!/env/prof/*.txt
+/env/prof/sys-symbols.txt
+
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+node_modules/
+/env/golden/
+
+# the tools of the checks, fetched (scripts/tools.py)
+/.tools/
+/.tools-*/
+/.tools.lock

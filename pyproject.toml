@@ -1,0 +1,79 @@
+[project]
+name = "ftl-agent"
+version = "0.0.0"
+description = "Reinforcement learning for FTL: Faster Than Light"
+requires-python = ">=3.12"
+
+# Python on the host runs through uv only: the interpreter (.python-version) and the tools below are
+# pinned in uv.lock. The game container has no network and runs its image's own python3 on the
+# standard library alone.
+[dependency-groups]
+dev = [
+    "ast-grep-cli==0.51.3",
+    "clang-format==23.1.5",
+    "pytest>=9",
+    "pytest-xdist==3.8.0",
+    "ruff==0.17.6",
+    "rust-just==1.59.0",
+]
+# the learning side (learn/, scripts/hidden_signals.py): analysis of recorded runs on the host
+learn = ["numpy>=2", "scikit-learn>=1.5"]
+# the learning machinery (learn/layout.py, model.py, ppo.py, probes.py) and its checks on toy problems
+# (tests_train/, `just check1`). Not a default group: `just check` neither installs it nor needs it.
+train = ["torch>=2.6"]
+
+[tool.uv]
+package = false
+# both groups are installed by `uv run`: the tests of learn/ run in `just check`
+default-groups = ["dev", "learn"]
+# the interpreter of .python-version as uv installs it, never one the machine happens to have
+python-preference = "only-managed"
+
+# The processor-only build of torch. On Linux, PyPI's wheel pulls the CUDA packages; the index below
+# holds the build without them. On macOS, PyPI's wheel is already the processor build.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+# vdev is a development copy on its way into env/vanilla; prof and research hold investigation scratch
+extend-exclude = ["env/vdev", "env/prof", "research", "env/vanilla/third_party", "env/build", "env/vanilla/build"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "SIM", "C4", "PIE", "RET", "RUF",
+    "BLE",    # blind except
+    "S110", "S112",   # try/except pass, try/except continue
+    "ERA",    # commented-out code
+    "PGH",    # blanket noqa / type: ignore
+    "ARG",    # unused arguments
+    "PLE", "PLW",
+    "T20",    # print in library code (scripts are exempted below)
+    "FIX",    # TODO/FIXME left in code
+    "C90",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 25
+
+[tool.ruff.lint.per-file-ignores]
+# command-line programs print their results
+"env/scripts/*.py" = ["T20"]
+"scripts/*.py" = ["T20"]
+# gen_types.py runs inside gdb's own Python, which may be older than ours: it keeps % formatting
+"env/vanilla/tools/*.py" = ["T20", "UP031"]
+# the data extractor: % formatting of report tables is kept as written
+"data/tools/*.py" = ["T20", "UP031"]
+# one hand-written tolerant XML parser; splitting it would not make it clearer
+"data/tools/ftlxml.py" = ["T20", "UP031", "C901"]
+"tests/*.py" = ["S101"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests_train"]
+pythonpath = ["env", "."]
