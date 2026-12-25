@@ -1,5 +1,6 @@
 """Visible crew orders: system repairs, oxygen response, helm protection, medbay healing, and v14 tactical signals."""
 
+import math
 from collections import defaultdict, deque
 
 import numpy as np
@@ -30,6 +31,26 @@ HEALTH_BAR = visible.HEALTH_BAR
 OXYGEN_LOW_STRIPE = 2  # Visible oxygen <= 2 corresponds to <= 5% red-striped floor (visible._oxygen).
 TILE_PIXELS = 35
 PRE_JUMP_BEACON_LIMIT_MIN = 3600  # 60 seconds at 60 FPS.
+LOOT_WAIT_MIN_HULL = 5
+LOOT_WAIT_MIN_OXYGEN = 35.0
+LOOT_WAIT_MIN_CREW_HB = 11  # strictly > 10
+LOOT_WAIT_MIN_REQUESTS = 11  # strictly > 10
+LOOT_WAIT_MIN_BEACON = PRE_JUMP_BEACON_LIMIT_MIN + 1  # strictly > 3600
+_LOOT_WAIT_KINDS = frozenset(
+    (
+        GLOBAL,
+        "player_ship",
+        "enemy_ship",
+        "player_room",
+        "system",
+        "crew",
+        "projectile",
+        "dialog",
+        "option",
+        "map",
+        "beacon",
+    )
+)
 
 
 def _integer(n, minimum):
@@ -2381,4 +2402,146 @@ def survival_economy_spare_power_signals(frames, schema, candidates):
         if len(power_ups) or len(power_downs) or len(wep_ons) or len(wep_offs):
             _spare_power_frame_signals(frame, kind_ids, slot_maps, power_ups, power_downs, wep_ons, wep_offs, out[i])
             _ion_storm_engine_recovery_frame(frame, kind_ids, slot_maps, power_ups, power_downs, wep_offs, out[i])
+    return out
+
+
+# ---- v17 loot-wait flags (strictly visible-only, fail-closed; v12..v16 functions left untouched above) ----
+
+
+def _loot_wait_crew_ok(ship, crew, value):
+    """True when player_ship.crew is complete and every own controllable non-drone crew has health_bar > 10."""
+    if value(ship, "crew") != len(crew):
+        return False
+    own_count = 0
+    for member in crew:
+        c_ship = value(member, "ship")
+        c_ctrl = value(member, "controllable")
+        c_drone = value(member, "drone")
+        if not (_integer(c_ship, -1) and c_ship <= 1 and _is_bool(c_ctrl) and _is_bool(c_drone)):
+            return False
+        if c_ship == 0 and c_ctrl == 1 and c_drone == 0:
+            own_count += 1
+            if not _integer(value(member, "health_bar"), LOOT_WAIT_MIN_CREW_HB):
+                return False
+    return own_count >= 1
+
+
+def _loot_wait_rooms_and_o2_ok(frame, ship, rows, value):
+    """True when player rooms have no visible fires and unique O2 system is intact and powered."""
+    rooms = [r for r in rows("player_room") if frame.owners[r] == ship]
+    if value(ship, "rooms") != len(rooms):
+        return False
+    room_set = set(rooms)
+    for room in rooms:
+        vis = value(room, "visible")
+        if not _is_bool(vis):
+            return False
+        if vis == 1 and value(room, "fires") != 0:
+            return False
+    systems = [s for s in rows("system") if frame.owners[s] == ship or frame.owners[s] in room_set]
+    if value(ship, "systems") != len(systems):
+        return False
+    o2_sys = _unique_system(systems, OXYGEN, value)
+    if o2_sys is None:
+        return False
+    return _integer(value(o2_sys, "health"), 1) and _integer(value(o2_sys, "effective_power"), 1)
+
+
+def _loot_wait_map_open(frame, rows, value):
+    """Return map.open bool when map/fleet contract passes, or None on fail-closed rejection."""
+    maps = rows("map")
+    if len(maps) != 1:
+        return None
+    world = maps[0]
+    map_open = value(world, "open")
+    choosing_sector = value(world, "choosing_sector")
+    if not (_is_bool(map_open) and _is_bool(choosing_sector)):
+        return None
+    if map_open == 0:
+        return False
+    if choosing_sector == 1:
+        return True
+    if value(world, "beacons_remembered") != 0:
+        return None
+    here_id = value(world, "here")
+    if not _integer(here_id, 0):
+        return None
+    beacons = [b for b in rows("beacon") if frame.owners[b] == world]
+    if value(world, "locations") != len(beacons):
+        return None
+    current = []
+    for b in beacons:
+        if value(b, "remembered") != 0:
+            return None
+        bid = value(b, "id")
+        if not _integer(bid, 0):
+            return None
+        if bid == here_id:
+            current.append(b)
+    if len(current) != 1 or value(current[0], "fleet") != 0:
+        return None
+    return True
+
+
+def _loot_wait_for_frame(frame, kind_ids, slot_maps):
+    """Return (open_map_hold, departure_jump_hold) visible-only fail-closed booleans for one frame."""
+    rows, value = _frame_accessors(frame, kind_ids, slot_maps)
+    globals_ = rows(GLOBAL)
+    ships = rows("player_ship")
+    enemies = rows("enemy_ship")
+    if len(globals_) != 1 or len(ships) != 1 or len(enemies) != 1:
+        return False, False
+    g, ship, enemy = globals_[0], ships[0], enemies[0]
+    if value(enemy, "destroyed") != 1 or value(enemy, "hostile") != 1:
+        return False, False
+    if value(ship, "jumping") != 0 or value(ship, "intruder_alert") != 0:
+        return False, False
+    if any(
+        value(g, field) != 0
+        for field in ("hazards.sun_level", "hazards.asteroids", "hazards.pulsar_level", "hazards.pds")
+    ):
+        return False, False
+    ship_o2 = value(ship, "oxygen")
+    if not (
+        _integer(value(ship, "hull"), LOOT_WAIT_MIN_HULL)
+        and ship_o2 is not None
+        and math.isfinite(float(ship_o2))
+        and float(ship_o2) >= LOOT_WAIT_MIN_OXYGEN
+    ):
+        return False, False
+    if not _loot_wait_rooms_and_o2_ok(frame, ship, rows, value):
+        return False, False
+    if not _loot_wait_crew_ok(ship, rows("crew"), value):
+        return False, False
+    projectiles = rows("projectile")
+    if value(g, "projectiles") != len(projectiles) or any(value(p, "owner") != 0 for p in projectiles):
+        return False, False
+    if len(rows("option")) != 0 or value(g, "can.choose") != 0:
+        return False, False
+    if any(value(d, "options") != 0 for d in rows("dialog")):
+        return False, False
+    if not (
+        _integer(value(g, "limits.requests"), LOOT_WAIT_MIN_REQUESTS)
+        and _integer(value(g, "limits.beacon"), LOOT_WAIT_MIN_BEACON)
+    ):
+        return False, False
+    map_open = _loot_wait_map_open(frame, rows, value)
+    if map_open is None:
+        return False, False
+    return True, map_open
+
+
+def loot_wait_frame_flags(frames, schema):
+    """Per-frame visible v17 loot-wait flags [B, 2]: (open_map_hold, departure_jump_hold), fail-closed."""
+    out = np.zeros((len(frames), 2), dtype=np.float32)
+    if not _LOOT_WAIT_KINDS.issubset(schema.kinds):
+        return out
+    slot_maps = [{name: idx for idx, name in enumerate(fields)} for fields in schema.fields]
+    kind_ids = {name: schema.kind(name) for name in _LOOT_WAIT_KINDS}
+    for i, frame in enumerate(frames):
+        open_hold, dep_hold = _loot_wait_for_frame(frame, kind_ids, slot_maps)
+        if open_hold:
+            out[i, 0] = 1.0
+        if dep_hold:
+            out[i, 1] = 1.0
     return out

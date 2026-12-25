@@ -32,6 +32,7 @@ from learn.repair import (
     economy_guidance_signals,
     fire_vent_signals,
     is_frame_unready,
+    loot_wait_frame_flags,
     medbay_power_signals,
     o2_broken_flags,
     pre_jump_readiness_hold_flags,
@@ -6278,3 +6279,470 @@ def test_v16_survival_economy_end_to_end_shifts_grads_bounds_isolation_and_check
     bad_nan_sd["v_combat_o2_b.weight"][0, 0] = float("nan")
     with pytest.raises(ValueError, match="nonfinite restored parameter"):
         model.restore(v16_ckpt | {"state_dict": bad_nan_sd}, schema, priors=bundle)
+
+
+def _loot_wait_obs(*, map_open=False, choosing_sector=False, fleet=False, burning=False):
+    obs = visible.mask(situated(enemy=ship(name="Box", crew=[])))
+    obs["enemy"]["destroyed"] = True
+    obs["enemy"]["hostile"] = True
+    obs["player"]["jumping"] = False
+    obs["player"]["intruder_alert"] = False
+    obs["player"]["hull"] = 20
+    obs["player"]["oxygen"] = 100
+    base_sys = obs["player"]["systems"][0]
+    obs["player"]["systems"].append(
+        dict(base_sys, id=OXYGEN, name="oxygen", room=1, health=1, max_health=1, power=1, effective_power=1)
+    )
+    for member in obs["player"]["crew"]:
+        member.update(ship=0, controllable=True, drone=False, health_bar=30)
+    for room in obs["player"]["rooms"]:
+        room.update(visible=True, fires=0)
+    obs["hazards"] = {
+        "nebula": False,
+        "storm": False,
+        "sun_level": False,
+        "pulsar_level": False,
+        "pds": False,
+        "asteroids": False,
+    }
+    obs["projectiles"] = []
+    obs["event"] = None
+    obs["can"]["choose"] = False
+    obs["limits"] = {"requests": 100, "beacon": 50000, "run": 600000}
+    obs["loops"] = dict.fromkeys(visible.SOUND_LOOPS, False)
+    obs["loops"]["burning"] = burning
+    obs["map"].update(open=map_open, choosing_sector=choosing_sector)
+    if map_open and not choosing_sector:
+        obs["map"]["here"] = 0
+        obs["map"]["locations"] = [
+            {
+                "id": 0,
+                "x": 100,
+                "y": 100,
+                "links": [1, 2],
+                "visited": True,
+                "exit": False,
+                "nebula": False,
+                "fleet": fleet,
+                "boss": False,
+                "store": False,
+                "distress": False,
+                "quest": False,
+            },
+            {
+                "id": 1,
+                "x": 200,
+                "y": 100,
+                "links": [0],
+                "visited": False,
+                "exit": False,
+                "nebula": False,
+                "fleet": False,
+                "boss": False,
+                "store": False,
+                "distress": False,
+                "quest": False,
+            },
+            {
+                "id": 2,
+                "x": 200,
+                "y": 200,
+                "links": [0],
+                "visited": False,
+                "exit": True,
+                "nebula": False,
+                "fleet": False,
+                "boss": False,
+                "store": False,
+                "distress": False,
+                "quest": False,
+            },
+        ]
+    elif map_open and choosing_sector:
+        obs["map"]["here"] = None
+        obs["map"]["locations"] = None
+        obs["map"]["current_sector"] = 0
+        obs["map"]["sectors"] = [
+            {"id": 0, "level": 0, "kind": 0, "type": None, "links": [1, 2], "visited": True},
+            {"id": 1, "level": 1, "kind": 0, "type": None, "links": [], "visited": False},
+            {"id": 2, "level": 1, "kind": 0, "type": None, "links": [], "visited": False},
+        ]
+    else:
+        obs["map"]["here"] = None
+        obs["map"]["locations"] = None
+    return obs
+
+
+def _set_frame_field(frame, schema, kind, field, *, value=None, state=layout.KNOWN, row_index=0):
+    kind_id = schema.kind(kind)
+    rows = np.flatnonzero(frame.kinds == kind_id)
+    row = int(rows[row_index])
+    slot = schema.fields[kind_id].index(field)
+    values = frame.values.copy()
+    states = frame.states.copy()
+    states[row, slot] = state
+    if value is not None:
+        values[row, slot] = value
+    return replace(frame, values=values, states=states)
+
+
+def test_v17_loot_wait_frame_flags_all_conditions_and_fail_closed(atmosphere):
+    bundle, schema, *_ = atmosphere
+    base_offers = [{"type": "open_map"}, {"type": "advance_short"}]
+
+    def enc(obs, offers=base_offers, *, history=None):
+        return encode.encode_decision(
+            obs, offers, bundle, history=history, schema=schema, directional_airlocks=True
+        ).frame
+
+    def flags_for(obs, offers=base_offers, *, history=None):
+        return loot_wait_frame_flags([enc(obs, offers, history=history)], schema)[0].tolist()
+
+    # Baseline valid map-closed frame -> [1.0, 0.0].
+    base = _loot_wait_obs()
+    assert flags_for(base) == [1.0, 0.0]
+
+    # 1. Destroyed hostile enemy checks + missing / duplicate ship checks.
+    for mut in (
+        lambda o: o.update(enemy=None),
+        lambda o: o["enemy"].update(destroyed=False),
+        lambda o: o["enemy"].update(destroyed=None),
+        lambda o: o["enemy"].update(hostile=False),
+        lambda o: o["enemy"].update(hostile=None),
+    ):
+        o = copy.deepcopy(base)
+        mut(o)
+        assert flags_for(o) == [0.0, 0.0]
+
+    # 2. Player not jumping / no intruder alert.
+    for key in ("jumping", "intruder_alert"):
+        for val in (True, None):
+            o = copy.deepcopy(base)
+            o["player"][key] = val
+            assert flags_for(o) == [0.0, 0.0]
+
+    # 3. No active damaging hazards (nebula and storm are allowed!).
+    o_ns = copy.deepcopy(base)
+    o_ns["hazards"].update(nebula=True, storm=True)
+    assert flags_for(o_ns) == [1.0, 0.0]
+    for hkey in ("sun_level", "asteroids", "pulsar_level", "pds"):
+        for val in (True, None):
+            o = copy.deepcopy(base)
+            o["hazards"][hkey] = val
+            assert flags_for(o) == [0.0, 0.0]
+
+    # 4. Hull >= 5 and ship oxygen >= 35.0 boundaries + UNKNOWN.
+    for hull, want in ((4, 0.0), (5, 1.0), (None, 0.0)):
+        o = copy.deepcopy(base)
+        o["player"]["hull"] = hull
+        assert flags_for(o) == [want, 0.0]
+    for o2_val, want in ((34.9, 0.0), (35.0, 1.0), (None, 0.0)):
+        o = copy.deepcopy(base)
+        o["player"]["oxygen"] = o2_val
+        assert flags_for(o) == [want, 0.0]
+
+    # 5. Unique O2 system intact & powered + systems completeness.
+    for mut in (
+        lambda o: o["player"].update(systems=[s for s in o["player"]["systems"] if s["id"] != OXYGEN]),
+        lambda o: o["player"]["systems"][-1].update(health=0),
+        lambda o: o["player"]["systems"][-1].update(health=None),
+        lambda o: o["player"]["systems"][-1].update(effective_power=0),
+        lambda o: o["player"]["systems"][-1].update(effective_power=None),
+    ):
+        o = copy.deepcopy(base)
+        mut(o)
+        assert flags_for(o) == [0.0, 0.0]
+    f_base = enc(base)
+    assert loot_wait_frame_flags(
+        [_set_frame_field(f_base, schema, "player_ship", "systems", state=layout.UNKNOWN)], schema
+    )[0].tolist() == [0.0, 0.0]
+    assert loot_wait_frame_flags([_set_frame_field(f_base, schema, "player_ship", "systems", value=99.0)], schema)[
+        0
+    ].tolist() == [0.0, 0.0]
+
+    # 6. Own controllable non-drone crew healthy (hb > 10, roster complete, >=1 own human).
+    for hb, want in ((10, 0.0), (11, 1.0), (None, 0.0)):
+        o = copy.deepcopy(base)
+        o["player"]["crew"][0]["health_bar"] = hb
+        assert flags_for(o) == [want, 0.0]
+    # Drone with low health_bar is ignored when at least 1 healthy own human exists.
+    o_drone = copy.deepcopy(base)
+    o_drone["player"]["crew"][1].update(drone=True, health_bar=5)
+    assert flags_for(o_drone) == [1.0, 0.0]
+    # Zero own controllable non-drone crew (empty, all drones, all mind-controlled, or all aboard enemy) -> [0, 0].
+    for mut in (
+        lambda o: o["player"].update(crew=[]),
+        lambda o: [c.update(drone=True) for c in o["player"]["crew"]],
+        lambda o: [c.update(controllable=False) for c in o["player"]["crew"]],
+        lambda o: [c.update(ship=1) for c in o["player"]["crew"]],
+        lambda o: o["player"]["crew"][1].update(ship=None),
+        lambda o: o["player"]["crew"][1].update(controllable=None),
+        lambda o: o["player"]["crew"][1].update(drone=None),
+    ):
+        o = copy.deepcopy(base)
+        mut(o)
+        assert flags_for(o) == [0.0, 0.0]
+    assert loot_wait_frame_flags(
+        [_set_frame_field(f_base, schema, "player_ship", "crew", state=layout.UNKNOWN)], schema
+    )[0].tolist() == [0.0, 0.0]
+    assert loot_wait_frame_flags([_set_frame_field(f_base, schema, "player_ship", "crew", value=99.0)], schema)[
+        0
+    ].tolist() == [0.0, 0.0]
+
+    # 7. No visible fire in visible player rooms (dark room allowed; unknown visible or rooms count fails closed).
+    o_dark = copy.deepcopy(base)
+    o_dark["player"]["rooms"][1].update(visible=False, fires=None, oxygen=None, breaches=None)
+    assert flags_for(o_dark) == [1.0, 0.0]
+    for mut in (
+        lambda o: o["player"]["rooms"][0].update(fires=1),
+        lambda o: o["player"]["rooms"][0].update(fires=None),
+        lambda o: o["player"]["rooms"][0].update(visible=None),
+    ):
+        o = copy.deepcopy(base)
+        mut(o)
+        assert flags_for(o) == [0.0, 0.0]
+    assert loot_wait_frame_flags(
+        [_set_frame_field(f_base, schema, "player_ship", "rooms", state=layout.UNKNOWN)], schema
+    )[0].tolist() == [0.0, 0.0]
+
+    # 8. No in-flight enemy or unknown-owner projectiles (player owner=0 allowed).
+    o_p0 = copy.deepcopy(base)
+    o_p0["projectiles"] = [{"position": {"x": 10, "y": 20}, "owner": 0, "space": 1, "type": 1}]
+    assert flags_for(o_p0) == [1.0, 0.0]
+    for owner in (1, -1, None):
+        o = copy.deepcopy(base)
+        o["projectiles"] = [{"position": {"x": 10, "y": 20}, "owner": owner, "space": 0, "type": 1}]
+        assert flags_for(o) == [0.0, 0.0]
+    assert loot_wait_frame_flags(
+        [_set_frame_field(f_base, schema, layout.GLOBAL, "projectiles", state=layout.UNKNOWN)], schema
+    )[0].tolist() == [0.0, 0.0]
+
+    # 9. No pending event choice (option rows, dialog.options unknown, global.can.choose).
+    o_ev = copy.deepcopy(base)
+    o_ev["event"] = {
+        "text": None,
+        "options": [
+            {
+                "index": 0,
+                "text": None,
+                "enabled": True,
+                "kind": 0,
+                "rewards": dict.fromkeys(visible.REWARDS),
+            }
+        ],
+    }
+    assert flags_for(o_ev) == [0.0, 0.0]
+    o_ev_unk = copy.deepcopy(base)
+    o_ev_unk["event"] = {"text": None, "options": None}
+    assert flags_for(o_ev_unk) == [0.0, 0.0]
+    o_can = copy.deepcopy(base)
+    o_can["can"]["choose"] = True
+    assert flags_for(o_can) == [0.0, 0.0]
+    o_can_unk = copy.deepcopy(base)
+    o_can_unk["can"]["choose"] = None
+    assert flags_for(o_can_unk) == [0.0, 0.0]
+
+    # 10. Pause-request (>10) & beacon-time (>3600) headroom boundaries + UNKNOWN.
+    for reqs, want in ((10, 0.0), (11, 1.0), (None, 0.0)):
+        o = copy.deepcopy(base)
+        o["limits"]["requests"] = reqs
+        assert flags_for(o) == [want, 0.0]
+    for bcn, want in ((3600, 0.0), (3601, 1.0), (None, 0.0)):
+        o = copy.deepcopy(base)
+        o["limits"]["beacon"] = bcn
+        assert flags_for(o) == [want, 0.0]
+    o_nlim = copy.deepcopy(base)
+    o_nlim["limits"] = None
+    assert flags_for(o_nlim) == [0.0, 0.0]
+
+    # 11. Map / Fleet visibility contract:
+    # 11a. Map closed with remembered fleet=True beacons in history STILL passes [1.0, 0.0]!
+    open_fleet = _loot_wait_obs(map_open=True, choosing_sector=False, fleet=True)
+    hist_after_fleet = encode.encode_decision(
+        open_fleet, [{"type": "close_windows"}], bundle, schema=schema, directional_airlocks=True
+    ).history
+    assert flags_for(base, history=hist_after_fleet) == [1.0, 0.0]
+    # 11b. Sector map open passes [1.0, 1.0] without inspecting beacon fleet!
+    sec_open = _loot_wait_obs(map_open=True, choosing_sector=True)
+    assert flags_for(sec_open, [{"type": "next_sector", "sector": 1}, {"type": "close_windows"}]) == [1.0, 1.0]
+    # 11c. Live beacon map open: fleet=False -> [1.0, 1.0]; fleet=True or None -> [0.0, 0.0].
+    bcn_open = _loot_wait_obs(map_open=True, choosing_sector=False, fleet=False)
+    bcn_offers = [{"type": "jump", "beacon": 1}, {"type": "close_windows"}]
+    assert flags_for(bcn_open, bcn_offers) == [1.0, 1.0]
+    assert flags_for(open_fleet, bcn_offers) == [0.0, 0.0]
+    bcn_fleet_unk = _loot_wait_obs(map_open=True, choosing_sector=False, fleet=None)
+    assert flags_for(bcn_fleet_unk, bcn_offers) == [0.0, 0.0]
+    # Remembered beacons while map open (locations=None with prior chart) -> fail closed [0.0, 0.0]!
+    hist_live = encode.encode_decision(bcn_open, bcn_offers, bundle, schema=schema, directional_airlocks=True).history
+    bcn_rem = copy.deepcopy(bcn_open)
+    bcn_rem["map"]["locations"] = None
+    bcn_rem["map"]["here"] = None
+    assert flags_for(bcn_rem, [{"type": "close_windows"}], history=hist_live) == [0.0, 0.0]
+    # Missing here_id / missing current beacon / unknown map flags -> [0.0, 0.0].
+    for mut in (
+        lambda o: o["map"].update(here=None),
+        lambda o: o["map"].update(here=99),
+        lambda o: o["map"].update(open=None),
+        lambda o: o["map"].update(choosing_sector=None),
+    ):
+        o = copy.deepcopy(bcn_open)
+        mut(o)
+        assert flags_for(o, [{"type": "close_windows"}]) == [0.0, 0.0]
+    # Duplicate current beacon id on open beacon map fails closed.
+    f_bcn = enc(bcn_open, bcn_offers)
+    f_dup_bcn = _set_frame_field(f_bcn, schema, "beacon", "id", value=0.0, row_index=1)
+    assert loot_wait_frame_flags([f_dup_bcn], schema)[0].tolist() == [0.0, 0.0]
+
+    # Record permutation invariance!
+    prng = np.random.default_rng(1717)
+    for f_orig, want in ((f_base, [1.0, 0.0]), (f_bcn, [1.0, 1.0])):
+        fp = _permute_frame(f_orig, prng.permutation(len(f_orig.kinds)), prng.permutation(len(f_orig.acts)))
+        assert loot_wait_frame_flags([fp], schema)[0].tolist() == want
+
+
+def test_v17_loot_wait_policy_shift_burning_within_kind_noop_and_invariance(atmosphere):
+    bundle, schema, *_ = atmosphere
+
+    def enc(obs, offers):
+        return encode.encode_decision(obs, offers, bundle, schema=schema, directional_airlocks=True).frame
+
+    offers_closed = [
+        {"type": "open_map"},
+        {"type": "open_sector_map"},
+        {"type": "advance_short"},
+        {"type": "advance_event"},
+    ]
+    offers_bcn = [
+        {"type": "jump", "beacon": 1},
+        {"type": "jump", "beacon": 2},
+        {"type": "open_sector_map"},
+        {"type": "close_windows"},
+    ]
+    offers_sec = [
+        {"type": "next_sector", "sector": 1},
+        {"type": "next_sector", "sector": 2},
+        {"type": "close_windows"},
+    ]
+    # 0: map closed active; 1: beacon map open active; 2: sector map open active
+    f0 = enc(_loot_wait_obs(map_open=False, burning=False), offers_closed)
+    f1 = enc(_loot_wait_obs(map_open=True, choosing_sector=False, fleet=False, burning=False), offers_bcn)
+    f2 = enc(_loot_wait_obs(map_open=True, choosing_sector=True, burning=False), offers_sec)
+    # 3: burning=True (dark-room fire!); 4: burning=None; 5: loops=None; 6: duplicate burning loop rows
+    f3 = enc(_loot_wait_obs(map_open=False, burning=True), offers_closed)
+    f4 = enc(_loot_wait_obs(map_open=False, burning=None), offers_closed)
+    o_nolp = _loot_wait_obs(map_open=False, burning=False)
+    o_nolp["loops"] = None
+    f5 = enc(o_nolp, offers_closed)
+    ls_kind = schema.kind("loop_state")
+    ls_rows = np.flatnonzero(f0.kinds == ls_kind)
+    burn_id = int(bundle.lookup("sound", "burning"))
+    burn_row = next(int(r) for r in ls_rows if int(f0.names[r]) == burn_id)
+    # Duplicate burning row with active=1 alongside active=0 -> must fail closed!
+    dup_vals = f0.values[burn_row : burn_row + 1].copy()
+    dup_vals[0, 0] = 1.0
+    f6 = replace(
+        f0,
+        kinds=np.concatenate([f0.kinds, f0.kinds[burn_row : burn_row + 1]]),
+        names=np.concatenate([f0.names, f0.names[burn_row : burn_row + 1]]),
+        owners=np.concatenate([f0.owners, f0.owners[burn_row : burn_row + 1]]),
+        values=np.concatenate([f0.values, dup_vals]),
+        states=np.concatenate([f0.states, f0.states[burn_row : burn_row + 1]]),
+    )
+    # 7: all-target no-op; 8: zero-target no-op; 9: enemy projectile; 10: non-matching (no enemy)
+    f7 = enc(_loot_wait_obs(map_open=False, burning=False), [{"type": "open_map"}, {"type": "open_sector_map"}])
+    f8 = enc(_loot_wait_obs(map_open=False, burning=False), [{"type": "advance_short"}, {"type": "advance_event"}])
+    o_ep = _loot_wait_obs(map_open=False, burning=False)
+    o_ep["projectiles"] = [{"position": {"x": 5, "y": 5}, "owner": 1, "space": 0, "type": 1}]
+    f9 = enc(o_ep, offers_closed)
+    o_ne = _loot_wait_obs(map_open=False, burning=False)
+    o_ne["enemy"] = None
+    f10 = enc(o_ne, offers_closed)
+
+    frames = [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10]
+    seen = model.see(frames, schema)
+    assert seen.loot_wait_flags.shape == (len(frames), 2)
+    assert seen.loot_wait_flags.dtype == torch.float32
+    # Seen.join parity
+    joined = model.Seen.join([model.see(frames[:5], schema), model.see(frames[5:], schema)])
+    assert torch.equal(seen.loot_wait_flags, joined.loot_wait_flags)
+
+    ppo.pin()
+    torch.manual_seed(202617)
+    net16 = model.Net(schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    for fn in (
+        net16.add_room_links,
+        net16.add_route_distance,
+        net16.add_repair_crew,
+        net16.add_center_rooms,
+        net16.add_oxygen_response,
+        net16.add_split_critic,
+        net16.add_crew_survival,
+        net16.add_atmosphere_safety,
+    ):
+        fn()
+    net16.add_bounded_safety(priors=bundle)
+    net16.add_combat_readiness()
+    net16.add_tactical_routing()
+    net16.add_fleet_safe_routing()
+    net16.add_survival_economy()
+
+    net17 = copy.deepcopy(net16)
+    rng_before = torch.random.get_rng_state()
+    net17.add_loot_wait()
+    assert torch.equal(rng_before, torch.random.get_rng_state())
+    assert [n for n, _ in net16.named_parameters()] == [n for n, _ in net17.named_parameters()]
+    assert sum(p.numel() for p in net16.parameters()) == sum(p.numel() for p in net17.parameters())
+    for k, v in net16.state_dict().items():
+        assert torch.equal(v, net17.state_dict()[k])
+
+    packed = tuple(layout.pack_frame(replace(f, hidden=np.ones(schema.hidden))) for f in frames)
+    hidden = model.PackedHidden(packed, schema).materialize()
+    with torch.no_grad():
+        pv16 = net16.policy_and_values(seen, hidden)
+        pv17 = net17.policy_and_values(seen, hidden)
+        s17_packed = net17.scores(model.PackedSeen(packed, schema).materialize())
+        s17_neg = net17(seen, replace(hidden, values=-hidden.values))[0]
+    assert torch.equal(pv17.log_p, s17_packed)
+    assert torch.equal(pv17.log_p, s17_neg)
+    assert torch.equal(pv17.expected, pv16.expected)
+    assert torch.equal(pv17.graded, pv16.graded)
+
+    # Active frames 0, 1, 2: exact match to independent -log(32) formula (<= 1e-6) + within-kind ratio preserved!
+    delta = -math.log(32.0)
+    assert delta == model.LOOT_WAIT_SHIFT
+    for row_idx, target_mask in (
+        (0, [True, True, False, False]),
+        (1, [True, True, True, False]),
+        (2, [True, True, False]),
+    ):
+        n_c = len(target_mask)
+        base_lp = pv16.log_p[row_idx, :n_c]
+        got_lp = pv17.log_p[row_idx, :n_c]
+        shift = torch.tensor([delta if m else 0.0 for m in target_mask], dtype=base_lp.dtype)
+        ref_lp = torch.log_softmax(base_lp + shift, dim=0)
+        assert float((got_lp - ref_lp).abs().max().item()) <= 1e-6
+        assert float((got_lp.exp() - ref_lp.exp()).abs().max().item()) <= 1e-6
+    # Within-kind ratios for jump (frame 1, cands 0 vs 1) and next_sector (frame 2, cands 0 vs 1) are preserved!
+    torch.testing.assert_close(
+        pv17.log_p[1, 0] - pv17.log_p[1, 1], pv16.log_p[1, 0] - pv16.log_p[1, 1], atol=1e-6, rtol=0
+    )
+    torch.testing.assert_close(
+        pv17.log_p[2, 0] - pv17.log_p[2, 1], pv16.log_p[2, 0] - pv16.log_p[2, 1], atol=1e-6, rtol=0
+    )
+
+    # Inactive / fail-closed / degenerate no-op frames 3..10: EXACT 0.0 diff vs v16!
+    for row_idx in range(3, len(frames)):
+        offered = seen.offered[row_idx]
+        assert float((pv17.log_p[row_idx, offered] - pv16.log_p[row_idx, offered]).abs().max().item()) == 0.0
+        assert float((pv17.h_total[row_idx] - pv16.h_total[row_idx]).abs().item()) == 0.0
+
+    # Permutation invariance of v17 forward scores across all frames!
+    prng = np.random.default_rng(17017)
+    perm_frames = [_permute_frame(f, prng.permutation(len(f.kinds)), prng.permutation(len(f.acts))) for f in frames]
+    with torch.no_grad():
+        perm_s = net17.scores(model.see(perm_frames, schema))
+    prng = np.random.default_rng(17017)
+    for row_idx, f in enumerate(frames):
+        _ = prng.permutation(len(f.kinds))
+        c_perm = prng.permutation(len(f.acts))
+        torch.testing.assert_close(perm_s[row_idx, : len(c_perm)], pv17.log_p[row_idx, c_perm], atol=1e-5, rtol=1e-5)

@@ -12174,3 +12174,507 @@ def test_bridge_episode_boarders_only_zero_max_hull_defeat(monkeypatch, expose_h
                 ep.step(pick1)
             assert exc.value.error == "InvalidReply"
             assert isinstance(exc.value.__cause__, ValueError)
+
+
+def test_v17_loot_wait_cli_config_resume_eval_and_settlement(local_train, tmp_path, monkeypatch):
+    ppo.pin()
+    torch.manual_seed(2031)
+    bundle = synthetic_bundle(oxygen=True, medbay=True, doors=True)
+    schema = encode.schema(bundle, hidden=FULLGAME_HIDDEN_WIDTH)
+    v8_net = model.Net(schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    v8_net.add_room_links()
+    v8_net.add_route_distance()
+    v8_net.add_repair_crew()
+    v8_net.add_center_rooms()
+    v8_net.add_oxygen_response()
+    bare_v8 = tmp_path / "bare_v8_for_b11.pt"
+    torch.save({"model": model.checkpoint(v8_net), "provenance": {"source": "bare-v8"}}, bare_v8)
+
+    base_args = vars(local_train) | {
+        "name": "b11-v17",
+        "dry_run": True,
+        "first": 1,
+        "workers": 1,
+        "episodes": 4,
+        "rate": 1e-4,
+        "checkpoint": bare_v8,
+        "power_guard": True,
+        "directional_airlocks": True,
+        "split_critic": True,
+        "crew_survival": True,
+        "atmosphere_safety": True,
+        "bounded_safety": True,
+        "combat_readiness": True,
+        "tactical_routing": True,
+        "fleet_safe_routing": True,
+        "survival_economy": True,
+        "loot_wait": True,
+        "survival_economy_settlement": True,
+    }
+
+    # Prerequisite & type rejections for --loot-wait.
+    for bad_combo in (
+        {"split_critic": False},
+        {"crew_survival": False},
+        {"atmosphere_safety": False},
+        {"bounded_safety": False},
+        {"combat_readiness": False},
+        {"tactical_routing": False},
+        {"fleet_safe_routing": False},
+        {"survival_economy": False},
+        {"directional_airlocks": False},
+        {"loot_wait": 1},
+    ):
+        with pytest.raises(ValueError):
+            fullgame_runner._check_budget(SimpleNamespace(**(base_args | bad_combo)))
+
+    with pytest.raises(ValueError, match="loot wait requires survival economy"):
+        no_se = tmp_path / "b11_no_se"
+        no_se.mkdir()
+        fullgame_runner._launch(
+            SimpleNamespace(**(base_args | {"survival_economy": None, "survival_economy_settlement": None})),
+            tmp_path / "no_se_runs",
+            no_se,
+            "clean",
+            bundle,
+            bridge.local_command(),
+        )
+
+    # Full 4-cohort Bout11 launch with --loot-wait + --survival-economy-settlement succeeds cleanly.
+    direct_runs, direct_state = tmp_path / "direct_b11_runs", tmp_path / "direct_b11_state"
+    direct_state.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(**base_args), direct_runs, direct_state, "clean", bundle, bridge.local_command()
+    )
+    direct_init = torch.load(direct_state / "initial.pt", weights_only=True)
+    direct_ckpt = torch.load(direct_state / "checkpoint.pt", weights_only=True)
+    assert direct_init["model"]["version"] == direct_ckpt["model"]["version"] == model.LOOT_WAIT_VERSION == 17
+    assert direct_ckpt["model"]["loot_wait"] is True and direct_ckpt["model"]["survival_economy"] is True
+    assert direct_ckpt["config"]["loot_wait"] is True
+    assert direct_ckpt["config"]["survival_economy"] is True
+    assert direct_ckpt["config"]["survival_economy_settlement"] is True
+
+    # Launch without --loot-wait omits "loot_wait" from config and model (stays v16).
+    v16_runs, v16_state = tmp_path / "v16_only_runs", tmp_path / "v16_only_state"
+    v16_state.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(**(base_args | {"name": "b10-v16", "episodes": 1, "loot_wait": None})),
+        v16_runs,
+        v16_state,
+        "clean",
+        bundle,
+        bridge.local_command(),
+    )
+    v16_ckpt = torch.load(v16_state / "checkpoint.pt", weights_only=True)
+    assert v16_ckpt["model"]["version"] == model.SURVIVAL_ECONOMY_VERSION == 16
+    assert "loot_wait" not in v16_ckpt["model"] and "loot_wait" not in v16_ckpt["config"]
+
+    # Refuses enabling --loot-wait when resuming a v16 run!
+    with pytest.raises(ValueError, match="loot wait requires a fresh start or bare initial weights"):
+        fullgame_runner._launch(
+            SimpleNamespace(
+                **(
+                    base_args
+                    | {
+                        "name": "b10-v16",
+                        "episodes": 2,
+                        "resume": True,
+                        "directional_airlocks": None,
+                        "split_critic": None,
+                        "crew_survival": None,
+                        "atmosphere_safety": None,
+                        "bounded_safety": None,
+                        "combat_readiness": None,
+                        "tactical_routing": None,
+                        "fleet_safe_routing": None,
+                        "survival_economy": None,
+                        "survival_economy_settlement": None,
+                        "loot_wait": True,
+                    }
+                )
+            ),
+            v16_runs,
+            v16_state,
+            "clean",
+            bundle,
+            bridge.local_command(),
+        )
+
+    # Staged resume omitting flags matches uninterrupted v17 run bit-for-bit!
+    res_runs, res_state = tmp_path / "res_b11_runs", tmp_path / "res_b11_state"
+    res_state.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(**(base_args | {"episodes": 1})), res_runs, res_state, "clean", bundle, bridge.local_command()
+    )
+    omitted_resume = base_args | {
+        "resume": True,
+        "directional_airlocks": None,
+        "split_critic": None,
+        "crew_survival": None,
+        "atmosphere_safety": None,
+        "bounded_safety": None,
+        "combat_readiness": None,
+        "tactical_routing": None,
+        "fleet_safe_routing": None,
+        "survival_economy": None,
+        "loot_wait": None,
+        "survival_economy_settlement": None,
+    }
+    fullgame_runner._launch(
+        SimpleNamespace(**(omitted_resume | {"episodes": 4})),
+        res_runs,
+        res_state,
+        "clean",
+        bundle,
+        bridge.local_command(),
+    )
+    ckpt_4 = torch.load(res_state / "checkpoint.pt", weights_only=True)
+    torch.testing.assert_close(ckpt_4["model"]["state_dict"], direct_ckpt["model"]["state_dict"], rtol=0, atol=0)
+    for opt_key in ("picker", "grader"):
+        torch.testing.assert_close(ckpt_4[opt_key]["state"], direct_ckpt[opt_key]["state"], rtol=0, atol=0)
+
+    # Eval on v17 checkpoint omitting --loot-wait succeeds and records config["loot_wait"] = True!
+    ev_dir = tmp_path / "eval_b11"
+    ev_dir.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(
+            **(
+                base_args
+                | {
+                    "mode": "eval",
+                    "name": "eval-b11",
+                    "episodes": 1,
+                    "question": "eval bout11",
+                    "checkpoint": direct_state / "checkpoint.pt",
+                    "directional_airlocks": None,
+                    "split_critic": None,
+                    "crew_survival": None,
+                    "atmosphere_safety": None,
+                    "bounded_safety": None,
+                    "combat_readiness": None,
+                    "tactical_routing": None,
+                    "fleet_safe_routing": None,
+                    "survival_economy": None,
+                    "loot_wait": None,
+                    "survival_economy_settlement": None,
+                }
+            )
+        ),
+        direct_runs,
+        ev_dir,
+        "clean",
+        bundle,
+        bridge.local_command(),
+    )
+    ev_ckpt = torch.load(ev_dir / "checkpoint.pt", weights_only=True)
+    assert "survival_economy_settlement" not in ev_ckpt["config"]
+    assert ev_ckpt["config"]["loot_wait"] is True and ev_ckpt["config"]["survival_economy"] is True
+
+    # Refuses disabling --loot-wait on v17 resume & detects initial.pt tampering!
+    with pytest.raises(ValueError, match="cannot disable loot wait"):
+        fullgame_runner._launch(
+            SimpleNamespace(**(omitted_resume | {"episodes": 5, "loot_wait": False})),
+            res_runs,
+            res_state,
+            "clean",
+            bundle,
+            bridge.local_command(),
+        )
+    init_p, ckpt_p = res_state / "initial.pt", res_state / "checkpoint.pt"
+    orig_init_b, orig_ckpt_b = init_p.read_bytes(), ckpt_p.read_bytes()
+    for mutate, expected_err in (
+        (lambda ti: ti["config"].pop("loot_wait"), "resume conditions changed: loot wait"),
+        (lambda ti: ti["model"].pop("loot_wait"), "checkpoint schema mismatch: loot wait"),
+        (
+            lambda ti: (ti["model"].__setitem__("version", 16), ti["model"].pop("loot_wait")),
+            "loot wait settings differ between initial checkpoint config and model",
+        ),
+        (
+            lambda ti: ti["model"].__setitem__("burning_sound_id", ti["model"]["burning_sound_id"] + 1),
+            "burning_sound_id .* disagrees with priors",
+        ),
+    ):
+        try:
+            t_init = torch.load(init_p, weights_only=True)
+            mutate(t_init)
+            torch.save(t_init, init_p)
+            t_ckpt = torch.load(ckpt_p, weights_only=True)
+            t_ckpt["initial_sha256"] = fullgame_runner.file_hash(init_p)
+            torch.save(t_ckpt, ckpt_p)
+            with pytest.raises(ValueError, match=expected_err):
+                fullgame_runner._launch(
+                    SimpleNamespace(**(omitted_resume | {"episodes": 5})),
+                    res_runs,
+                    res_state,
+                    "clean",
+                    bundle,
+                    bridge.local_command(),
+                )
+        finally:
+            init_p.write_bytes(orig_init_b)
+            ckpt_p.write_bytes(orig_ckpt_b)
+
+    # CLI argparse for --[no-]loot-wait (default None, True, False).
+    parsed = {}
+
+    def capture_budget(ns):
+        parsed["lw"] = ns.loot_wait
+        raise ValueError("stop-after-parse")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fullgame_runner, "_check_budget", capture_budget)
+        for extra, exp in (([], None), (["--loot-wait"], True), (["--no-loot-wait"], False)):
+            with pytest.raises(SystemExit):
+                fullgame_runner.main(
+                    ["train", "--name", "b11-parse", "--first", "1", "--episodes", "1", "--dry-run", *extra]
+                )
+            assert parsed["lw"] is exp
+
+
+def test_v18_action_score_cli_config_resume_eval_and_orthogonality(local_train, tmp_path, monkeypatch):
+    ppo.pin()
+    torch.manual_seed(2032)
+    bundle = synthetic_bundle(oxygen=True, medbay=True, doors=True)
+    schema = encode.schema(bundle, hidden=FULLGAME_HIDDEN_WIDTH)
+    v8_net = model.Net(schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    v8_net.add_room_links()
+    v8_net.add_route_distance()
+    v8_net.add_repair_crew()
+    v8_net.add_center_rooms()
+    v8_net.add_oxygen_response()
+    bare_v8 = tmp_path / "bare_v8_for_b12.pt"
+    torch.save({"model": model.checkpoint(v8_net), "provenance": {"source": "bare-v8"}}, bare_v8)
+
+    base_args = vars(local_train) | {
+        "name": "b12-v18",
+        "dry_run": True,
+        "first": 1,
+        "workers": 1,
+        "episodes": 4,
+        "rate": 1e-4,
+        "checkpoint": bare_v8,
+        "power_guard": True,
+        "directional_airlocks": True,
+        "split_critic": True,
+        "crew_survival": True,
+        "atmosphere_safety": True,
+        "bounded_safety": True,
+        "combat_readiness": True,
+        "tactical_routing": True,
+        "fleet_safe_routing": True,
+        "survival_economy": True,
+        "loot_wait": None,
+        "action_score": True,
+        "survival_economy_settlement": True,
+    }
+
+    # Prerequisite & type rejections for --action-score.
+    for bad_combo in (
+        {"split_critic": False},
+        {"crew_survival": False},
+        {"atmosphere_safety": False},
+        {"bounded_safety": False},
+        {"combat_readiness": False},
+        {"tactical_routing": False},
+        {"fleet_safe_routing": False},
+        {"survival_economy": False},
+        {"directional_airlocks": False},
+        {"action_score": 1},
+    ):
+        with pytest.raises(ValueError):
+            fullgame_runner._check_budget(SimpleNamespace(**(base_args | bad_combo)))
+
+    with pytest.raises(ValueError, match="action score requires survival economy"):
+        no_se = tmp_path / "b12_no_se"
+        no_se.mkdir()
+        fullgame_runner._launch(
+            SimpleNamespace(**(base_args | {"survival_economy": None, "survival_economy_settlement": None})),
+            tmp_path / "no_se_runs",
+            no_se,
+            "clean",
+            bundle,
+            bridge.local_command(),
+        )
+
+    # Full 4-cohort Bout12 launch (pure v16 + --action-score, loot_wait omitted) succeeds cleanly.
+    direct_runs, direct_state = tmp_path / "direct_b12_runs", tmp_path / "direct_b12_state"
+    direct_state.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(**base_args), direct_runs, direct_state, "clean", bundle, bridge.local_command()
+    )
+    direct_init = torch.load(direct_state / "initial.pt", weights_only=True)
+    direct_ckpt = torch.load(direct_state / "checkpoint.pt", weights_only=True)
+    assert direct_init["model"]["version"] == direct_ckpt["model"]["version"] == model.ACTION_SCORE_VERSION == 18
+    assert direct_ckpt["model"]["action_score"] is True
+    assert direct_ckpt["model"]["score_bound"] == model.ACTION_SCORE_BOUND == 2.5
+    assert "loot_wait" not in direct_ckpt["model"] and "loot_wait" not in direct_ckpt["config"]
+    assert direct_ckpt["config"]["action_score"] is True
+    assert direct_ckpt["config"]["survival_economy"] is True
+    assert direct_ckpt["config"]["survival_economy_settlement"] is True
+
+    # Orthogonal combination (--action-score + --loot-wait) also launches and saves cleanly.
+    both_runs, both_state = tmp_path / "both_b12_runs", tmp_path / "both_b12_state"
+    both_state.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(**(base_args | {"name": "b12-v18-lw", "episodes": 1, "loot_wait": True})),
+        both_runs,
+        both_state,
+        "clean",
+        bundle,
+        bridge.local_command(),
+    )
+    both_ckpt = torch.load(both_state / "checkpoint.pt", weights_only=True)
+    assert both_ckpt["model"]["version"] == model.ACTION_SCORE_VERSION == 18
+    assert both_ckpt["model"]["action_score"] is True and both_ckpt["model"]["loot_wait"] is True
+    assert both_ckpt["config"]["action_score"] is True and both_ckpt["config"]["loot_wait"] is True
+
+    # Refuses enabling --action-score on v16 resume, or enabling --loot-wait on v18(no-lw) resume!
+    v16_runs, v16_state = tmp_path / "v16_b12_runs", tmp_path / "v16_b12_state"
+    v16_state.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(**(base_args | {"name": "b10-v16", "episodes": 1, "action_score": None})),
+        v16_runs,
+        v16_state,
+        "clean",
+        bundle,
+        bridge.local_command(),
+    )
+    omitted_base = {
+        "resume": True,
+        "directional_airlocks": None,
+        "split_critic": None,
+        "crew_survival": None,
+        "atmosphere_safety": None,
+        "bounded_safety": None,
+        "combat_readiness": None,
+        "tactical_routing": None,
+        "fleet_safe_routing": None,
+        "survival_economy": None,
+        "loot_wait": None,
+        "action_score": None,
+        "survival_economy_settlement": None,
+    }
+    with pytest.raises(ValueError, match="action score requires a fresh start or bare initial weights"):
+        fullgame_runner._launch(
+            SimpleNamespace(**(base_args | omitted_base | {"name": "b10-v16", "episodes": 2, "action_score": True})),
+            v16_runs,
+            v16_state,
+            "clean",
+            bundle,
+            bridge.local_command(),
+        )
+
+    # Staged resume omitting flags matches uninterrupted v18 run bit-for-bit!
+    res_runs, res_state = tmp_path / "res_b12_runs", tmp_path / "res_b12_state"
+    res_state.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(**(base_args | {"episodes": 1})), res_runs, res_state, "clean", bundle, bridge.local_command()
+    )
+    with pytest.raises(ValueError, match="loot wait requires a fresh start or bare initial weights"):
+        fullgame_runner._launch(
+            SimpleNamespace(**(base_args | omitted_base | {"episodes": 2, "loot_wait": True})),
+            res_runs,
+            res_state,
+            "clean",
+            bundle,
+            bridge.local_command(),
+        )
+    fullgame_runner._launch(
+        SimpleNamespace(**(base_args | omitted_base | {"episodes": 4})),
+        res_runs,
+        res_state,
+        "clean",
+        bundle,
+        bridge.local_command(),
+    )
+    ckpt_4 = torch.load(res_state / "checkpoint.pt", weights_only=True)
+    torch.testing.assert_close(ckpt_4["model"]["state_dict"], direct_ckpt["model"]["state_dict"], rtol=0, atol=0)
+    for opt_key in ("picker", "grader"):
+        torch.testing.assert_close(ckpt_4[opt_key]["state"], direct_ckpt[opt_key]["state"], rtol=0, atol=0)
+
+    # Eval on v18 checkpoint omitting --action-score succeeds and records config["action_score"] = True!
+    ev_dir = tmp_path / "eval_b12"
+    ev_dir.mkdir()
+    fullgame_runner._launch(
+        SimpleNamespace(
+            **(
+                base_args
+                | omitted_base
+                | {
+                    "resume": False,
+                    "mode": "eval",
+                    "name": "eval-b12",
+                    "episodes": 1,
+                    "question": "eval bout12",
+                    "checkpoint": direct_state / "checkpoint.pt",
+                }
+            )
+        ),
+        direct_runs,
+        ev_dir,
+        "clean",
+        bundle,
+        bridge.local_command(),
+    )
+    ev_ckpt = torch.load(ev_dir / "checkpoint.pt", weights_only=True)
+    assert "survival_economy_settlement" not in ev_ckpt["config"]
+    assert "loot_wait" not in ev_ckpt["config"]
+    assert ev_ckpt["config"]["action_score"] is True and ev_ckpt["config"]["survival_economy"] is True
+
+    # Refuses disabling --action-score on v18 resume & detects initial.pt tampering!
+    with pytest.raises(ValueError, match="cannot disable action score"):
+        fullgame_runner._launch(
+            SimpleNamespace(**(base_args | omitted_base | {"episodes": 5, "action_score": False})),
+            res_runs,
+            res_state,
+            "clean",
+            bundle,
+            bridge.local_command(),
+        )
+
+    init_p, ckpt_p = res_state / "initial.pt", res_state / "checkpoint.pt"
+    orig_init_b, orig_ckpt_b = init_p.read_bytes(), ckpt_p.read_bytes()
+    for mutate, expected_err in (
+        (lambda ti: ti["config"].pop("action_score"), "resume conditions changed: action score"),
+        (lambda ti: ti["model"].pop("action_score"), "checkpoint schema mismatch: action score"),
+        (lambda ti: ti["model"].__setitem__("score_bound", 3.0), "checkpoint schema mismatch: action score"),
+        (
+            lambda ti: ti["model"].__setitem__("loot_wait", True),
+            "loot wait settings differ between initial checkpoint config and model",
+        ),
+    ):
+        try:
+            t_init = torch.load(init_p, weights_only=True)
+            mutate(t_init)
+            torch.save(t_init, init_p)
+            t_ckpt = torch.load(ckpt_p, weights_only=True)
+            t_ckpt["initial_sha256"] = fullgame_runner.file_hash(init_p)
+            torch.save(t_ckpt, ckpt_p)
+            with pytest.raises(ValueError, match=expected_err):
+                fullgame_runner._launch(
+                    SimpleNamespace(**(base_args | omitted_base | {"episodes": 5})),
+                    res_runs,
+                    res_state,
+                    "clean",
+                    bundle,
+                    bridge.local_command(),
+                )
+        finally:
+            init_p.write_bytes(orig_init_b)
+            ckpt_p.write_bytes(orig_ckpt_b)
+
+    # CLI argparse for --[no-]action-score (default None, True, False).
+    parsed = {}
+
+    def capture_budget(ns):
+        parsed["as"] = ns.action_score
+        raise ValueError("stop-after-parse")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fullgame_runner, "_check_budget", capture_budget)
+        for extra, exp in (([], None), (["--action-score"], True), (["--no-action-score"], False)):
+            with pytest.raises(SystemExit):
+                fullgame_runner.main(
+                    ["train", "--name", "b12-parse", "--first", "1", "--episodes", "1", "--dry-run", *extra]
+                )
+            assert parsed["as"] is exp

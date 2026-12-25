@@ -34,13 +34,14 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint as activation_checkpoint
 
-from learn.layout import KNOWN, NO_RECORD, STATES, UNKNOWN, PackedFrame, Schema, unpack_frame
+from learn.layout import GLOBAL, KNOWN, NO_RECORD, STATES, UNKNOWN, PackedFrame, Schema, unpack_frame
 from learn.repair import (
     all_crew_signals,
     atmosphere_safety_signals,
     dark_clean_airlock_signals,
     economy_guidance_signals,
     fire_vent_signals,
+    loot_wait_frame_flags,
     medbay_power_signals,
     o2_broken_flags,
     pre_jump_readiness_hold_flags,
@@ -61,6 +62,8 @@ from learn.route import (
 VALID_READOUTS = ("mean", "ship")
 ROOM_CHILDREN = ("system", "crew", "destination")
 ENEMY_ROOM_CHILDREN = ("enemy_system", "anon_crew", "room_memory", "destination")
+LOOT_WAIT_SHIFT = -math.log(32.0)
+ACTION_SCORE_BOUND = 2.5
 _CPU = torch.device("cpu")
 
 # what a row that is no record, or no candidate, holds
@@ -119,6 +122,7 @@ class Seen:
     survival_fleet_avoid_signals: torch.Tensor
     survival_spare_power_signals: torch.Tensor
     economy_guidance_signals: torch.Tensor
+    loot_wait_flags: torch.Tensor
 
     def to(self, device):
         return Seen(**{name: tensor.to(device) for name, tensor in self.__dict__.items()})
@@ -266,6 +270,7 @@ def see(frames, schema):
     se_exit_progress, se_at_exit, se_explore, se_fleet_avoid = survival_economy_routing(frames, schema, candidates)
     se_spare_power = survival_economy_spare_power_signals(frames, schema, candidates)
     econ_guidance = economy_guidance_signals(frames, schema, candidates)
+    loot_wait = loot_wait_frame_flags(frames, schema)
     return Seen(
         situation=torch.tensor([frame.situation for frame in frames]),
         kinds=column("kinds", records, torch.long),
@@ -314,6 +319,7 @@ def see(frames, schema):
         survival_fleet_avoid_signals=torch.from_numpy(se_fleet_avoid),
         survival_spare_power_signals=torch.from_numpy(se_spare_power),
         economy_guidance_signals=torch.from_numpy(econ_guidance),
+        loot_wait_flags=torch.from_numpy(loot_wait),
     )
 
 
@@ -393,18 +399,34 @@ def _kind_groups(acts, offered, num_kinds):
     return acts_safe, in_group, kind_offered
 
 
-def two_stage_distribution(kind_logits, cand_logits, acts, offered, num_kinds):
+def _within_kind_entropy(cand_logits, in_group, kind_offered, num_kinds):
+    group_logits = cand_logits.unsqueeze(1).expand(-1, num_kinds, -1)  # [B, K, C]
+    zeros_kc = torch.zeros_like(group_logits)
+    active_group = torch.where(kind_offered.unsqueeze(-1), group_logits, zeros_kc)
+    safe_group = active_group.masked_fill(kind_offered.unsqueeze(-1) & ~in_group, float("-inf"))
+    log_pc_k = torch.log_softmax(safe_group, dim=-1)  # [B, K, C]
+    safe_log_pc_k = torch.where(in_group, log_pc_k, zeros_kc)
+    pc_k = torch.where(in_group, safe_log_pc_k.exp(), zeros_kc)
+    h_group = -(pc_k * safe_log_pc_k).sum(dim=-1)  # [B, K]
+    return safe_log_pc_k, h_group
+
+
+def two_stage_distribution(kind_logits, cand_logits, acts, offered, num_kinds, *, entropy_cand_logits=None):
     """Exact deterministic hierarchical distribution log P(c) = log P(kind(c)) + log P(c | kind(c)).
 
     Returns (log_p_joint, h_total, h_kind, h_within, h_loss), where:
       - h_total = h_kind + h_within is exact Shannon entropy over offered candidates, and
-      - h_loss = h_kind + (pk.detach() * h_group).sum(dim=-1) detaches kind probabilities from the
-        within-kind entropy term so kind_head gets no bonus for high-fanout action kinds.
+      - h_loss = h_kind + (pk.detach() * h_group_reg).sum(dim=-1) detaches kind probabilities from the
+        within-kind entropy term so kind_head gets no bonus for high-fanout action kinds; when
+        entropy_cand_logits is provided (v18 action_score), h_group_reg is computed from those base
+        candidate logits so entropy regularizes residuals toward zero rather than opposing domain priors.
     """
     if kind_logits.ndim != 2 or kind_logits.shape[1] != num_kinds:
         raise ValueError(f"kind_logits must have shape [B, {num_kinds}], got {tuple(kind_logits.shape)}")
     if cand_logits.shape != offered.shape or kind_logits.shape[0] != offered.shape[0]:
         raise ValueError("kind_logits, cand_logits, acts, and offered shapes disagree")
+    if entropy_cand_logits is not None and entropy_cand_logits.shape != offered.shape:
+        raise ValueError("entropy_cand_logits shape disagrees with offered")
     acts_safe, in_group, kind_offered = _kind_groups(acts, offered, num_kinds)
 
     masked_kl = kind_logits.masked_fill(~kind_offered, float("-inf"))
@@ -414,17 +436,14 @@ def two_stage_distribution(kind_logits, cand_logits, acts, offered, num_kinds):
     pk = torch.where(kind_offered, safe_log_pk.exp(), zeros_k)
     h_kind = -(pk * safe_log_pk).sum(dim=-1)  # [B]
 
-    group_logits = cand_logits.unsqueeze(1).expand(-1, num_kinds, -1)  # [B, K, C]
-    zeros_kc = torch.zeros_like(group_logits)
-    active_group = torch.where(kind_offered.unsqueeze(-1), group_logits, zeros_kc)
-    safe_group = active_group.masked_fill(kind_offered.unsqueeze(-1) & ~in_group, float("-inf"))
-    log_pc_k = torch.log_softmax(safe_group, dim=-1)  # [B, K, C]
-    safe_log_pc_k = torch.where(in_group, log_pc_k, zeros_kc)
-    pc_k = torch.where(in_group, safe_log_pc_k.exp(), zeros_kc)
-    h_group = -(pc_k * safe_log_pc_k).sum(dim=-1)  # [B, K]
+    safe_log_pc_k, h_group = _within_kind_entropy(cand_logits, in_group, kind_offered, num_kinds)
     h_within = (pk * h_group).sum(dim=-1)  # [B]
     h_total = h_kind + h_within
-    h_loss = h_kind + (pk.detach() * h_group).sum(dim=-1)
+    if entropy_cand_logits is None:
+        h_loss = h_kind + (pk.detach() * h_group).sum(dim=-1)
+    else:
+        _, h_group_reg = _within_kind_entropy(entropy_cand_logits, in_group, kind_offered, num_kinds)
+        h_loss = torch.where(torch.isfinite(h_within), h_kind + (pk.detach() * h_group_reg).sum(dim=-1), h_within)
 
     log_pk_c = safe_log_pk.gather(1, acts_safe)  # [B, C]
     log_pc_k_c = safe_log_pc_k.gather(1, acts_safe.unsqueeze(1)).squeeze(1)  # [B, C]
@@ -589,6 +608,13 @@ class O2CriticResidual(nn.Linear):
         nn.init.zeros_(self.bias)
 
 
+class ActionScoreHead(nn.Embedding):
+    """Zero-initialized per-action-kind candidate scoring weights; consumes no RNG draws."""
+
+    def reset_parameters(self):
+        nn.init.zeros_(self.weight)
+
+
 def _bound(raw, init_bias, cap=1.0):
     """Smoothly bound a head output within init_bias +/- cap, exact at init with unit slope."""
     bias = raw.new_tensor(init_bias) if isinstance(init_bias, (tuple, list)) else init_bias
@@ -695,6 +721,10 @@ class Net(nn.Module):
         self.economy_guidance = None
         self.v_combat_o2_a = None
         self.v_combat_o2_b = None
+        self.loot_wait = False
+        self.action_score = False
+        self.action_score_head = None
+        self.score_bound = None
         if static_features:
             table = (
                 torch.zeros(schema.names, static_features) if priors is None else torch.from_numpy(priors.matrix.copy())
@@ -958,67 +988,91 @@ class Net(nn.Module):
             nn.init.constant_(self.explore_routing.bias[1], math.log(4))
         self.survival_economy = True
 
+    def add_loot_wait(self):
+        """Enable v17 fixed -log(32) post-kill map-open/departure shift without adding parameters or RNG draws."""
+        if not self.survival_economy or self.loot_wait:
+            raise ValueError("loot wait requires survival economy and can only be added once")
+        required_acts = {"open_map", "open_sector_map", "jump", "next_sector"}
+        if not required_acts.issubset(self.schema.acts):
+            raise ValueError("missing loot wait actions")
+        required_kinds = {
+            GLOBAL,
+            "player_ship",
+            "enemy_ship",
+            "player_room",
+            "system",
+            "crew",
+            "projectile",
+            "dialog",
+            "option",
+            "map",
+            "beacon",
+            "loop_state",
+        }
+        if not required_kinds.issubset(self.schema.kinds):
+            raise ValueError("missing loot wait record kinds")
+        self.loot_wait = True
+
+    def add_action_score(self):
+        """Replace shared candidate output with zero-init per-kind bounded scoring, with no RNG draws."""
+        if not self.survival_economy or self.action_score:
+            raise ValueError("action score requires survival economy and can only be added once")
+        if (
+            not isinstance(self.score, nn.Sequential)
+            or len(self.score) != 3
+            or not isinstance(self.score[0], nn.Linear)
+            or not isinstance(self.score[1], nn.ReLU)
+            or not isinstance(self.score[2], nn.Linear)
+        ):
+            raise ValueError("unexpected candidate score layer")
+        weight = self.kind.weight
+        self.score = nn.Sequential(self.score[0], self.score[1])
+        self.action_score_head = ActionScoreHead(
+            self.num_kinds, 2 * self.width, device=weight.device, dtype=weight.dtype
+        )
+        self.action_score = True
+        self.score_bound = ACTION_SCORE_BOUND
+
     def param_groups(self) -> ParamGroups:
         """Strictly disjoint 4-part partition (backbone, policy_head, v_a_head, grader) of all parameters."""
-        backbone = [
-            *self.kind.parameters(),
-            *self.name.parameters(),
-            *self.row.parameters(),
-            *self.owned.parameters(),
-            *self.situation.parameters(),
-            *self.encoder.parameters(),
-        ]
-        if self.static_projection is not None:
-            backbone.extend(self.static_projection.parameters())
-        if self.room_links is not None:
-            backbone.extend(self.room_links.parameters())
-        if self.enemy_room_links is not None:
-            backbone.extend(self.enemy_room_links.parameters())
-        policy_head = [*self.act.parameters(), *self.score.parameters()]
-        if self.kind_head is not None:
-            policy_head.extend(self.kind_head.parameters())
-        if self.route_distance is not None:
-            policy_head.extend(self.route_distance.parameters())
-        if self.repair_crew is not None:
-            policy_head.extend(self.repair_crew.parameters())
-        if self.oxygen_response is not None:
-            policy_head.extend(self.oxygen_response.parameters())
-        if self.crew_survival is not None:
-            policy_head.extend(self.crew_survival.parameters())
-        if self.atmosphere_safety is not None:
-            policy_head.extend(self.atmosphere_safety.parameters())
-        if self.exit_sector_map is not None:
-            policy_head.extend(self.exit_sector_map.parameters())
-        if self.spare_power is not None:
-            policy_head.extend(self.spare_power.parameters())
-        if self.waste_guard is not None:
-            policy_head.extend(self.waste_guard.parameters())
-        if self.fire_vent is not None:
-            policy_head.extend(self.fire_vent.parameters())
-        if self.medbay_power is not None:
-            policy_head.extend(self.medbay_power.parameters())
-        if self.pre_jump_readiness is not None:
-            policy_head.extend(self.pre_jump_readiness.parameters())
-        if self.explore_routing is not None:
-            policy_head.extend(self.explore_routing.parameters())
-        if self.fleet_avoid is not None:
-            policy_head.extend(self.fleet_avoid.parameters())
-        if self.o2_rescue_kind is not None:
-            policy_head.extend(self.o2_rescue_kind.parameters())
-        if self.economy_guidance is not None:
-            policy_head.extend(self.economy_guidance.parameters())
-        v_a_head = list(self.expected.parameters())
-        if self.expected_macro is not None:
-            v_a_head.extend(self.expected_macro.parameters())
-        if self.v_combat_o2_a is not None:
-            v_a_head.extend(self.v_combat_o2_a.parameters())
-        grader = [*self.told.parameters(), *self.graded.parameters()]
-        if self.v_combat_o2_b is not None:
-            grader.extend(self.v_combat_o2_b.parameters())
-        if self.told_macro is not None:
-            grader.extend(self.told_macro.parameters())
-        if self.graded_macro is not None:
-            grader.extend(self.graded_macro.parameters())
+
+        def collect(*modules):
+            return [p for mod in modules if mod is not None for p in mod.parameters()]
+
+        backbone = collect(
+            self.kind,
+            self.name,
+            self.row,
+            self.owned,
+            self.situation,
+            self.encoder,
+            self.static_projection,
+            self.room_links,
+            self.enemy_room_links,
+        )
+        policy_head = collect(
+            self.act,
+            self.score,
+            self.action_score_head,
+            self.kind_head,
+            self.route_distance,
+            self.repair_crew,
+            self.oxygen_response,
+            self.crew_survival,
+            self.atmosphere_safety,
+            self.exit_sector_map,
+            self.spare_power,
+            self.waste_guard,
+            self.fire_vent,
+            self.medbay_power,
+            self.pre_jump_readiness,
+            self.explore_routing,
+            self.fleet_avoid,
+            self.o2_rescue_kind,
+            self.economy_guidance,
+        )
+        v_a_head = collect(self.expected, self.expected_macro, self.v_combat_o2_a)
+        grader = collect(self.told, self.graded, self.v_combat_o2_b, self.told_macro, self.graded_macro)
         return ParamGroups(backbone=backbone, policy_head=policy_head, v_a_head=v_a_head, grader=grader)
 
     def grader_groups(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
@@ -1147,6 +1201,17 @@ class Net(nn.Module):
     def _cand_logits(self, seen, records, whole):
         every = whole.unsqueeze(1).expand(-1, seen.acts.shape[1], -1)
         about = [_at(records, seen.first), _at(records, seen.second), self.act(seen.acts), every]
+        if self.action_score:
+            h = self.score(torch.cat(about, dim=-1))
+            acts_safe, in_group, _ = _kind_groups(seen.acts, seen.offered, self.num_kinds)
+            raw = (h * self.action_score_head(acts_safe)).sum(dim=-1)
+            safe_raw = torch.where(seen.offered, raw, torch.zeros_like(raw))
+            group_counts = in_group.sum(dim=-1).clamp_min(1)
+            group_means = (in_group * safe_raw.unsqueeze(1)).sum(dim=-1) / group_counts
+            cand_means = group_means.gather(1, acts_safe)
+            centered = torch.where(seen.offered, raw - cand_means, torch.zeros_like(raw))
+            bounded = self.score_bound * torch.tanh(centered / self.score_bound)
+            return bounded.masked_fill(~seen.offered, float("-inf"))
         scores = self.score(torch.cat(about, dim=-1)).squeeze(-1)
         if self.route_distance is not None and not self.bounded_safety:
             scores = scores + self.route_distance(whole) * seen.jump_progress
@@ -1205,7 +1270,7 @@ class Net(nn.Module):
             )
         return cand_logits, kind_logits
 
-    def _tactical_crew_step(self, seen, cand_logits, kind_logits, whole, kinds, burning_on):
+    def _tactical_crew_step(self, seen, cand_logits, kind_logits, whole, kinds, burning_on, *, defer_pilot=False):
         cap = self.bound_cap
         log4, log8 = math.log(4), math.log(8)
         dtype = seen.exit_jump_progress.dtype
@@ -1253,6 +1318,8 @@ class Net(nn.Module):
             w_o2_kind = _bound(self.o2_rescue_kind(whole), log4, cap)
             kind_logits = kind_logits + w_o2_kind * (moves & send.bool()).any(-1, keepdim=True) * (kinds == move)
         dispatch = moves & send.bool()
+        if defer_pilot:
+            return shifted, kind_logits, (dispatch, pilot, relief, send)
         tilted = shifted + pilot * relief
         correction = _log_mass(shifted, dispatch) - _log_mass(tilted, dispatch)
         cand_logits = tilted + send * correction
@@ -1263,6 +1330,9 @@ class Net(nn.Module):
         log4, log8 = math.log(4), math.log(8)
         kinds = torch.arange(self.num_kinds, device=kind_logits.device)
         dtype = seen.exit_jump_progress.dtype
+        base_cand_logits = cand_logits if self.action_score else None
+        if self.action_score:
+            cand_logits = torch.zeros_like(base_cand_logits)
 
         combat_mask = self.state_combat_mask(seen)
         non_combat = (~combat_mask).to(dtype=dtype)
@@ -1281,7 +1351,15 @@ class Net(nn.Module):
         cand_logits, kind_logits = self._tactical_routing_step(
             seen, cand_logits, kind_logits, whole, kinds, combat_mask, non_combat, pre_jump_hold
         )
-        cand_logits, kind_logits = self._tactical_crew_step(seen, cand_logits, kind_logits, whole, kinds, burning_on)
+        pilot_tilt = None
+        if self.action_score:
+            cand_logits, kind_logits, pilot_tilt = self._tactical_crew_step(
+                seen, cand_logits, kind_logits, whole, kinds, burning_on, defer_pilot=True
+            )
+        else:
+            cand_logits, kind_logits = self._tactical_crew_step(
+                seen, cand_logits, kind_logits, whole, kinds, burning_on
+            )
 
         repower_o2, depower_o2, grat_air = seen.atmosphere_signals.unbind(dim=-1)
         grat_air = torch.maximum(grat_air, seen.dark_visibly_clean_airlock * burning_off.to(grat_air.dtype))
@@ -1390,7 +1468,38 @@ class Net(nn.Module):
                 kinds,
                 ("upgrade", "upgrade_reactor", "store_open", "buy", "buy_confirm"),
             )
-        return two_stage_distribution(kind_logits, cand_logits, seen.acts, seen.offered, self.num_kinds)
+        if self.action_score:
+            dispatch, pilot, relief, send = pilot_tilt
+            bonus = torch.where(seen.offered, cand_logits, torch.zeros_like(cand_logits))
+            cand_logits = base_cand_logits + bonus
+            tilted = cand_logits + pilot * relief
+            correction = _log_mass(cand_logits, dispatch) - _log_mass(tilted, dispatch)
+            cand_logits = tilted + send * correction
+        if self.loot_wait:
+            burning_rows = seen.present & (seen.kinds == self.loop_state_kind) & (seen.names == self.burning_sound_id)
+            loot_burning_off = (burning_rows.sum(dim=1) == 1) & burning_off.squeeze(-1)
+            open_hold = (seen.loot_wait_flags[:, 0] > 0.5) & loot_burning_off
+            dep_hold = (seen.loot_wait_flags[:, 1] > 0.5) & loot_burning_off
+            open_map_id = self.schema.act("open_map")
+            open_sector_map_id = self.schema.act("open_sector_map")
+            jump_id = self.schema.act("jump")
+            next_sector_id = self.schema.act("next_sector")
+            open_acts = (seen.acts == open_map_id) | (seen.acts == open_sector_map_id)
+            dep_acts = (seen.acts == jump_id) | (seen.acts == next_sector_id)
+            target_cands = (open_hold.unsqueeze(-1) & open_acts) | (dep_hold.unsqueeze(-1) & dep_acts)
+            apply_row = (seen.offered & target_cands).any(dim=-1) & (seen.offered & ~target_cands).any(dim=-1)
+            shift_kinds = (
+                (apply_row & open_hold).unsqueeze(-1) & ((kinds == open_map_id) | (kinds == open_sector_map_id))
+            ) | ((apply_row & dep_hold).unsqueeze(-1) & ((kinds == jump_id) | (kinds == next_sector_id)))
+            kind_logits = kind_logits + shift_kinds.to(dtype=kind_logits.dtype) * LOOT_WAIT_SHIFT
+        return two_stage_distribution(
+            kind_logits,
+            cand_logits,
+            seen.acts,
+            seen.offered,
+            self.num_kinds,
+            entropy_cand_logits=base_cand_logits,
+        )
 
     def _policy_bounded(self, seen, cand_logits, kind_logits, whole):
         if self.tactical_routing:
@@ -1698,6 +1807,10 @@ COMBAT_READINESS_VERSION = 13  # Bounded-safety networks with combat-gated routi
 TACTICAL_ROUTING_VERSION = 14  # Combat-readiness networks with enemy links, LeakyReLU critics, & 4 tactical heads.
 FLEET_SAFE_ROUTING_VERSION = 15  # Tactical-routing networks with fleet-safe routing, fleet_avoid, & clean macro B.
 SURVIVAL_ECONOMY_VERSION = 16  # Fleet-safe networks with O2 revival, balanced explore, economy guidance, & V_macro_B.
+LOOT_WAIT_VERSION = 17  # Survival-economy networks with fixed -log(32) post-kill map-open/departure hold.
+ACTION_SCORE_VERSION = (
+    18  # Survival-economy networks with per-kind bounded candidate scoring decoupled from kind deltas.
+)
 
 
 def checkpoint(net):
@@ -1729,6 +1842,10 @@ def checkpoint(net):
         version = FLEET_SAFE_ROUTING_VERSION
     if net.survival_economy:
         version = SURVIVAL_ECONOMY_VERSION
+    if net.loot_wait:
+        version = LOOT_WAIT_VERSION
+    if net.action_score:
+        version = ACTION_SCORE_VERSION
     return {
         "version": version,
         **({"room_links": True} if net.room_links is not None else {}),
@@ -1744,6 +1861,8 @@ def checkpoint(net):
         **({"tactical_routing": True} if net.tactical_routing else {}),
         **({"fleet_safe_routing": True} if net.fleet_safe_routing else {}),
         **({"survival_economy": True} if net.survival_economy else {}),
+        **({"loot_wait": True} if net.loot_wait else {}),
+        **({"action_score": True, "score_bound": net.score_bound} if net.action_score else {}),
         "schema_digest": net.schema.digest(),
         "bundle_id": net.schema.bundle,
         "matrix_sha256": digest,
@@ -1771,7 +1890,29 @@ _FEATURE_VERSIONS = (
 
 
 def _parse_checkpoint_features(payload, version):
-    survival_econ = version == SURVIVAL_ECONOMY_VERSION
+    action_score = version == ACTION_SCORE_VERSION
+    if (
+        ("action_score" in payload) != action_score
+        or ("score_bound" in payload) != action_score
+        or (
+            action_score
+            and (
+                payload["action_score"] is not True
+                or type(payload["score_bound"]) is not float
+                or payload["score_bound"] != ACTION_SCORE_BOUND
+            )
+        )
+    ):
+        raise ValueError("checkpoint schema mismatch: action score")
+    if action_score:
+        if "loot_wait" in payload and payload["loot_wait"] is not True:
+            raise ValueError("checkpoint schema mismatch: loot wait")
+        loot_wait = payload.get("loot_wait") is True
+    else:
+        loot_wait = version == LOOT_WAIT_VERSION
+        if ("loot_wait" in payload) != loot_wait or (loot_wait and payload["loot_wait"] is not True):
+            raise ValueError("checkpoint schema mismatch: loot wait")
+    survival_econ = version == SURVIVAL_ECONOMY_VERSION or loot_wait or action_score
     if ("survival_economy" in payload) != survival_econ or (survival_econ and payload["survival_economy"] is not True):
         raise ValueError("checkpoint schema mismatch: survival economy")
     fleet_safe = version == FLEET_SAFE_ROUTING_VERSION or survival_econ
@@ -1798,6 +1939,8 @@ def _parse_checkpoint_features(payload, version):
     ):
         raise ValueError("checkpoint schema mismatch: bounded safety")
     enabled = {
+        "action_score": action_score,
+        "loot_wait": loot_wait,
         "survival_economy": survival_econ,
         "fleet_safe_routing": fleet_safe,
         "tactical_routing": tactical,
@@ -1851,6 +1994,8 @@ def restore(payload, schema, *, priors=None):
         TACTICAL_ROUTING_VERSION,
         FLEET_SAFE_ROUTING_VERSION,
         SURVIVAL_ECONOMY_VERSION,
+        LOOT_WAIT_VERSION,
+        ACTION_SCORE_VERSION,
     )
     if type(version) is not int or version not in versions:
         raise ValueError("checkpoint schema mismatch")
@@ -1912,6 +2057,10 @@ def restore(payload, schema, *, priors=None):
         net.add_fleet_safe_routing()
     if enabled["survival_economy"]:
         net.add_survival_economy()
+    if enabled["loot_wait"]:
+        net.add_loot_wait()
+    if enabled["action_score"]:
+        net.add_action_score()
     net.load_state_dict(payload["state_dict"], strict=True)
     _verify_restored_table(net, payload["matrix_sha256"])
     if version >= SURVIVAL_ECONOMY_VERSION:

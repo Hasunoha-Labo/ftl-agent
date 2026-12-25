@@ -2325,3 +2325,363 @@ def test_v16_survival_economy_optimizer_groups_lrs_and_decoupled_update():
     assert not torch.equal(net_j.v_combat_o2_a.weight, a_o2_j)
     assert not torch.equal(net_j.v_combat_o2_b.weight, b_o2_j)
     assert all(torch.isfinite(p).all() for p in net_j.parameters())
+
+
+def test_v17_loot_wait_ppo_recomputation_gradients_and_update():
+    from ftlenv import visible
+    from test_fullgame import synthetic_bundle
+
+    from learn import check2, encode, model
+    from tests.test_visible import ship, situated
+
+    ppo.pin()
+    bundle = synthetic_bundle(oxygen=True, medbay=True, doors=True)
+    ftl_schema = encode.schema(bundle, hidden=27)
+    torch.manual_seed(1717)
+    net = Net(ftl_schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    for fn in (
+        net.add_room_links,
+        net.add_route_distance,
+        net.add_repair_crew,
+        net.add_center_rooms,
+        net.add_oxygen_response,
+        net.add_split_critic,
+        net.add_crew_survival,
+        net.add_atmosphere_safety,
+    ):
+        fn()
+    net.add_bounded_safety(priors=bundle)
+    net.add_combat_readiness()
+    net.add_tactical_routing()
+    net.add_fleet_safe_routing()
+    net.add_survival_economy()
+    net_v16 = copy.deepcopy(net)
+    net.add_loot_wait()
+
+    def make_obs(*, active=True, map_open=False):
+        obs = visible.mask(situated(enemy=ship(name="Box", crew=[])))
+        obs["enemy"]["destroyed"] = active
+        obs["enemy"]["hostile"] = True
+        obs["player"]["jumping"] = False
+        obs["player"]["intruder_alert"] = False
+        obs["player"]["hull"] = 20
+        obs["player"]["oxygen"] = 100
+        base_sys = obs["player"]["systems"][0]
+        obs["player"]["systems"].append(
+            dict(base_sys, id=2, name="oxygen", room=1, health=1, max_health=1, power=1, effective_power=1)
+        )
+        for member in obs["player"]["crew"]:
+            member.update(ship=0, controllable=True, drone=False, health_bar=30)
+        for room in obs["player"]["rooms"]:
+            room.update(visible=True, fires=0)
+        obs["hazards"] = dict.fromkeys(visible.HAZARDS, False)
+        obs["projectiles"] = []
+        obs["event"] = None
+        obs["can"]["choose"] = False
+        obs["limits"] = {"requests": 100, "beacon": 50000, "run": 600000}
+        obs["loops"] = dict.fromkeys(visible.SOUND_LOOPS, False)
+        obs["map"].update(open=map_open, choosing_sector=False)
+        if map_open:
+            obs["map"]["here"] = 0
+            obs["map"]["locations"] = [
+                {
+                    "id": 0,
+                    "x": 100,
+                    "y": 100,
+                    "links": [1],
+                    "visited": True,
+                    "exit": False,
+                    "nebula": False,
+                    "fleet": False,
+                    "boss": False,
+                    "store": False,
+                    "distress": False,
+                    "quest": False,
+                },
+                {
+                    "id": 1,
+                    "x": 200,
+                    "y": 100,
+                    "links": [0],
+                    "visited": False,
+                    "exit": True,
+                    "nebula": False,
+                    "fleet": False,
+                    "boss": False,
+                    "store": False,
+                    "distress": False,
+                    "quest": False,
+                },
+            ]
+        else:
+            obs["map"]["here"] = None
+            obs["map"]["locations"] = None
+        return obs
+
+    f_closed = dataclasses.replace(
+        encode.encode_decision(
+            make_obs(active=True, map_open=False),
+            [{"type": "open_map"}, {"type": "advance_short"}],
+            bundle,
+            schema=ftl_schema,
+            directional_airlocks=True,
+        ).frame,
+        hidden=np.ones(27, dtype=np.float32),
+    )
+    f_open = dataclasses.replace(
+        encode.encode_decision(
+            make_obs(active=True, map_open=True),
+            [{"type": "jump", "beacon": 1}, {"type": "close_windows"}],
+            bundle,
+            schema=ftl_schema,
+            directional_airlocks=True,
+        ).frame,
+        hidden=np.ones(27, dtype=np.float32),
+    )
+    f_combat = dataclasses.replace(
+        encode.encode_decision(
+            make_obs(active=False, map_open=False),
+            [{"type": "open_map"}, {"type": "advance_short"}],
+            bundle,
+            schema=ftl_schema,
+            directional_airlocks=True,
+        ).frame,
+        hidden=np.ones(27, dtype=np.float32),
+    )
+    frames = [f_closed, f_open, f_combat, f_closed]
+    seen = model.see(frames, ftl_schema)
+    hidden = model.hide(frames, ftl_schema)
+    assert seen.loot_wait_flags.tolist() == [[1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]]
+
+    # Recomputation consistency: policy_and_values() matches scores() AND matches independent -log(32) shift from v16!
+    pv = net.policy_and_values(seen, hidden)
+    with torch.no_grad():
+        scores_only = net.scores(seen)
+        v16_log_p = net_v16.scores(seen)
+        v16_probs = v16_log_p.exp()
+    assert torch.equal(pv.log_p.detach(), scores_only)
+    for active_row in (0, 1, 3):
+        p0, p1 = v16_probs[active_row, 0], v16_probs[active_row, 1]
+        denom = p0 / 32.0 + p1
+        expected_probs = torch.stack((p0 / 32.0 / denom, p1 / denom))
+        torch.testing.assert_close(pv.log_p[active_row, :2].detach().exp(), expected_probs, atol=1e-6, rtol=0.0)
+        assert float(pv.log_p[active_row, 0].detach().item()) < float(v16_log_p[active_row, 0].item()) - 1.0
+    assert torch.equal(pv.log_p[2].detach(), v16_log_p[2])
+    loss = -(pv.log_p[0, 0] + pv.log_p[1, 1] + 0.01 * pv.h_loss[:2].sum())
+    grad_kh = torch.autograd.grad(loss, net.kind_head[-1].bias)[0]
+    assert torch.isfinite(grad_kh).all() and float(grad_kh.abs().sum().item()) > 0.0
+
+    # Full paired PPO update (single-epoch & multi-epoch) has exact zero pre-update KL and finite updated weights.
+    picks = torch.tensor([0, 1, 1, 0])
+    old_logs = scores_only.gather(1, picks.unsqueeze(-1)).squeeze(-1).detach()
+    assert torch.equal(pv.log_p.detach().gather(1, picks.unsqueeze(-1)).squeeze(-1), old_logs)
+    paired = check2.PairedBatch(
+        seen,
+        hidden,
+        picks,
+        old_logs,
+        torch.zeros(4),
+        torch.tensor([1.0, -0.5, 0.75, -1.0]),
+        torch.tensor([0.5, -0.25, 0.5, -0.5]),
+        torch.tensor([1.0, 1.0, 1.0, 1.0]),
+        1,
+        0,
+        0,
+        0,
+        (4,),
+        None,
+        None,
+    )
+    assert ppo.moved(net, paired) == 0.0
+    assert abs(ppo.moved(net_v16, paired)) > 0.1
+    settings_1 = ppo.Settings(
+        rate=1e-4,
+        grader_rate=1.5e-4,
+        macro_grader_rate=1e-4,
+        epochs=1,
+        batches=1,
+        grader_epochs=1,
+        largest_step=0.5,
+        separate_va_clip=True,
+        decouple_clip=True,
+        entropy_pk_detached=True,
+    )
+    net_1 = copy.deepcopy(net)
+    kh_before_1 = net_1.kind_head[-1].bias.detach().clone()
+    rep_1 = check2.update_paired(
+        net_1, ppo.make_optimizers(net_1, settings_1), paired, settings_1, torch.Generator().manual_seed(17)
+    )
+    assert rep_1["total_grader_steps"] == 2
+    assert math.isfinite(rep_1["first_step_moved"])
+    assert not torch.equal(net_1.kind_head[-1].bias, kh_before_1)
+    assert all(torch.isfinite(p).all() for p in net_1.parameters())
+
+    settings = ppo.Settings(
+        rate=1e-4,
+        grader_rate=1.5e-4,
+        macro_grader_rate=1e-4,
+        epochs=2,
+        batches=2,
+        grader_epochs=1,
+        largest_step=0.5,
+        separate_va_clip=True,
+        decouple_clip=True,
+        entropy_pk_detached=True,
+    )
+    kh_before = net.kind_head[-1].bias.detach().clone()
+    rep = check2.update_paired(
+        net, ppo.make_optimizers(net, settings), paired, settings, torch.Generator().manual_seed(17)
+    )
+    assert rep["total_grader_steps"] == 6
+    assert math.isfinite(rep["first_step_moved"])
+    assert not torch.equal(net.kind_head[-1].bias, kh_before)
+    assert all(torch.isfinite(p).all() for p in net.parameters())
+
+
+def test_v18_action_score_paired_ppo_update_and_gradient_isolation():
+    from ftlenv import visible
+    from test_fullgame import synthetic_bundle
+    from test_model import _add_v12_stack
+
+    from learn import check2, encode, model
+    from tests.test_visible import ship, situated
+
+    ppo.pin()
+    bundle = synthetic_bundle(oxygen=True, medbay=True, doors=True)
+    ftl_schema = encode.schema(bundle, hidden=27)
+
+    def make_v18(with_loot_wait=False):
+        torch.manual_seed(1818)
+        net = Net(ftl_schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+        _add_v12_stack(net, bundle)
+        net.add_combat_readiness()
+        net.add_tactical_routing()
+        net.add_fleet_safe_routing()
+        net.add_survival_economy()
+        if with_loot_wait:
+            net.add_loot_wait()
+        net.add_action_score()
+        return net
+
+    obs_econ = visible.mask(situated())
+    obs_econ["player"]["scrap"] = 120
+    sys_ids = [s["id"] for s in obs_econ["player"]["systems"]]
+    offers_econ = [
+        {"type": "upgrade", "system": sys_ids[0]},
+        {"type": "upgrade", "system": sys_ids[1]},
+        {"type": "power", "system": sys_ids[0], "level": obs_econ["player"]["systems"][0]["power"] + 1},
+        {"type": "power", "system": sys_ids[1], "level": obs_econ["player"]["systems"][1]["power"] + 1},
+        {"type": "close_windows"},
+    ]
+    f_econ = dataclasses.replace(
+        encode.encode_decision(obs_econ, offers_econ, bundle, schema=ftl_schema, directional_airlocks=True).frame,
+        hidden=np.ones(27, dtype=np.float32),
+    )
+
+    obs_o2 = visible.mask(situated(enemy=ship(name="Box")))
+    obs_o2["enemy"]["hostile"] = True
+    obs_o2["enemy"]["destroyed"] = False
+    base_sys = obs_o2["player"]["systems"][0]
+    o2_room = obs_o2["player"]["rooms"][-1]["id"]
+    other_room = obs_o2["player"]["rooms"][0]["id"]
+    obs_o2["player"]["rooms"][-1]["oxygen"] = 80
+    obs_o2["player"]["rooms"][0]["oxygen"] = 80
+    obs_o2["player"]["systems"][0]["name"] = "pilot"
+    obs_o2["player"]["systems"][0]["room"] = other_room
+    obs_o2["player"]["systems"].append(
+        dict(
+            base_sys,
+            id=2,
+            name="oxygen",
+            room=o2_room,
+            health=0,
+            max_health=1,
+            power=0,
+            effective_power=0,
+            functioning=False,
+        )
+    )
+    obs_o2["player"]["crew"] = obs_o2["player"]["crew"][:2]
+    for idx, member in enumerate(obs_o2["player"]["crew"]):
+        member["room"] = other_room
+        member["health"] = 100
+        member["manning"] = idx == 0
+    e_rooms = [r["id"] for r in obs_o2["enemy"]["rooms"]]
+    offers_o2 = [
+        {"type": "move", "crew": 0, "room": o2_room},
+        {"type": "move", "crew": 1, "room": o2_room},
+        {"type": "move", "crew": 1, "room": other_room},
+        {"type": "aim", "slot": 0, "room": e_rooms[0], "autofire": False},
+        {"type": "aim", "slot": 0, "room": e_rooms[-1], "autofire": False},
+    ]
+    f_o2 = dataclasses.replace(
+        encode.encode_decision(obs_o2, offers_o2, bundle, schema=ftl_schema, directional_airlocks=True).frame,
+        hidden=np.ones(27, dtype=np.float32),
+    )
+
+    # Batch picks ONLY power_up (row 0, 2) and aim (row 1, 3): upgrade and move are NEVER picked.
+    frames = [f_econ, f_o2, f_econ, f_o2]
+    seen = model.see(frames, ftl_schema)
+    hidden = model.hide(frames, ftl_schema)
+    pu_id = ftl_schema.act("power_up")
+    up_id = ftl_schema.act("upgrade")
+    mv_id = ftl_schema.act("move")
+    aim_id = ftl_schema.act("aim")
+    close_id = ftl_schema.act("close")
+    pu_idx = int(torch.where(seen.offered[0] & (seen.acts[0] == pu_id))[0][0])
+    aim_idx = int(torch.where(seen.offered[1] & (seen.acts[1] == aim_id))[0][0])
+    picks = torch.tensor([pu_idx, aim_idx, pu_idx, aim_idx])
+
+    for with_lw in (False, True):
+        net = make_v18(with_loot_wait=with_lw)
+        with torch.no_grad():
+            scores_only = net.scores(seen)
+        pv = net.policy_and_values(seen, hidden)
+        assert torch.equal(pv.log_p.detach(), scores_only)
+        old_logs = scores_only.gather(1, picks.unsqueeze(-1)).squeeze(-1).detach()
+        paired = check2.PairedBatch(
+            seen,
+            hidden,
+            picks,
+            old_logs,
+            torch.zeros(4),
+            torch.tensor([-1.0, 1.0, -0.5, 0.75]),
+            torch.tensor([-0.5, 0.5, -0.25, 0.5]),
+            torch.tensor([1.0, 1.0, 1.0, 1.0]),
+            1,
+            0,
+            0,
+            0,
+            (4,),
+            None,
+            None,
+        )
+        assert ppo.moved(net, paired) == 0.0
+        settings = ppo.Settings(
+            rate=1e-4,
+            grader_rate=1.5e-4,
+            macro_grader_rate=1e-4,
+            epochs=2,
+            batches=2,
+            grader_epochs=1,
+            largest_step=0.5,
+            separate_va_clip=True,
+            decouple_clip=True,
+            entropy_pk_detached=True,
+        )
+        score0_before = net.score[0].weight.detach().clone()
+        rep = check2.update_paired(
+            net, ppo.make_optimizers(net, settings), paired, settings, torch.Generator().manual_seed(18)
+        )
+        assert rep["total_grader_steps"] == 6
+        assert math.isfinite(rep["first_step_moved"])
+        assert all(torch.isfinite(p).all() for p in net.parameters())
+        # Picked multi-candidate kinds updated; unpicked/singleton kinds remain untouched at exact 0!
+        w = net.action_score_head.weight.detach()
+        assert float(w[pu_id].abs().sum().item()) > 0.0
+        assert float(w[aim_id].abs().sum().item()) > 0.0
+        assert float(w[up_id].abs().max().item()) == 0.0
+        assert float(w[mv_id].abs().max().item()) == 0.0
+        assert float(w[close_id].abs().max().item()) == 0.0
+        # Shared candidate trunk score[0] also updates on multi-step PPO once action_score_head moves off 0.
+        assert not torch.equal(net.score[0].weight, score0_before)

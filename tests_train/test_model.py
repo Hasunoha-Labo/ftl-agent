@@ -1903,3 +1903,520 @@ def test_v16_survival_economy_groups_zero_rng_critics_macro_b_borrowed_and_linea
     f_c = encode.encode_decision(obs_lin, offers_lin, child, schema=c_sch).frame
     with torch.no_grad():
         assert torch.equal(parent_v16.scores(see([f_p], p_sch)), child_v16.scores(see([f_c], c_sch)))
+
+
+def test_v17_loot_wait_checkpoint_compatibility_and_zero_extra_params():
+    from ftlenv import candidates, visible
+    from test_fullgame import synthetic_bundle
+
+    from learn import encode, layout, ppo
+    from learn import priors as priors_mod
+    from learn.priors import build_from_objects
+    from tests.test_visible import situated
+
+    ppo.pin()
+    bundle = synthetic_bundle(oxygen=True, medbay=True, doors=True)
+    ftl_schema = encode.schema(bundle, hidden=27)
+
+    # Identical init RNG & weights between v16 and v17!
+    torch.manual_seed(1717)
+    net16 = Net(ftl_schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    _add_v12_stack(net16, bundle)
+    net16.add_combat_readiness()
+    net16.add_tactical_routing()
+    net16.add_fleet_safe_routing()
+    with pytest.raises(ValueError, match="loot wait requires survival economy"):
+        net16.add_loot_wait()
+    net16.add_survival_economy()
+    v16_ckpt = model.checkpoint(net16)
+    assert v16_ckpt["version"] == model.SURVIVAL_ECONOMY_VERSION == 16
+    assert "loot_wait" not in v16_ckpt
+
+    torch.manual_seed(1717)
+    net17 = Net(ftl_schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    _add_v12_stack(net17, bundle)
+    net17.add_combat_readiness()
+    net17.add_tactical_routing()
+    net17.add_fleet_safe_routing()
+    net17.add_survival_economy()
+    rng_before = torch.random.get_rng_state()
+    net17.add_loot_wait()
+    assert torch.equal(rng_before, torch.random.get_rng_state())
+    with pytest.raises(ValueError, match="can only be added once"):
+        net17.add_loot_wait()
+
+    # Exact parameter/buffer/state_dict equality with v16 (zero added weights!).
+    assert list(net17.state_dict().keys()) == list(net16.state_dict().keys())
+    assert [n for n, _ in net17.named_parameters()] == [n for n, _ in net16.named_parameters()]
+    assert [n for n, _ in net17.named_buffers()] == [n for n, _ in net16.named_buffers()]
+    for k, v in net16.state_dict().items():
+        assert torch.equal(net17.state_dict()[k], v)
+    pg16, pg17 = net16.param_groups(), net17.param_groups()
+    assert [len(g) for g in pg17] == [len(g) for g in pg16]
+
+    # v17 checkpoint save/restore + tamper rejections + backward v16 restore.
+    v17_ckpt = model.checkpoint(net17)
+    assert v17_ckpt["version"] == model.LOOT_WAIT_VERSION == 17
+    assert v17_ckpt["loot_wait"] is True and v17_ckpt["survival_economy"] is True
+    r17 = model.restore(v17_ckpt, ftl_schema, priors=bundle)
+    assert r17.loot_wait is True and r17.survival_economy is True
+    for k, v in net17.state_dict().items():
+        assert torch.equal(r17.state_dict()[k], v)
+    r16 = model.restore(v16_ckpt, ftl_schema, priors=bundle)
+    assert r16.survival_economy is True and r16.loot_wait is False
+
+    for bad in (
+        v16_ckpt | {"loot_wait": True},
+        v16_ckpt | {"version": 17},
+        v17_ckpt | {"version": 16},
+        v17_ckpt | {"loot_wait": False},
+        v17_ckpt | {"loot_wait": 1},
+        {k: v for k, v in v17_ckpt.items() if k != "loot_wait"},
+        {k: v for k, v in v17_ckpt.items() if k != "survival_economy"},
+    ):
+        with pytest.raises(ValueError, match="schema mismatch"):
+            model.restore(bad, ftl_schema, priors=bundle)
+
+    # Nonfinite parameter rejection on v17 restore.
+    bad_sd = {k: v.clone() for k, v in v17_ckpt["state_dict"].items()}
+    bad_sd["v_combat_o2_a.weight"][0, 0] = float("nan")
+    with pytest.raises(ValueError, match="nonfinite restored parameter"):
+        model.restore(v17_ckpt | {"state_dict": bad_sd}, ftl_schema, priors=bundle)
+
+    # Missing required action / record kind rejected at add_loot_wait().
+    trim_act = layout.Schema(
+        kinds=ftl_schema.kinds,
+        fields=ftl_schema.fields,
+        acts=tuple(a for a in ftl_schema.acts if a != "next_sector"),
+        slots=ftl_schema.slots,
+        situations=ftl_schema.situations,
+        names=ftl_schema.names,
+        hidden=ftl_schema.hidden,
+        bundle=ftl_schema.bundle,
+    )
+    t_act = Net(trim_act, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    _add_v12_stack(t_act, bundle)
+    t_act.add_combat_readiness()
+    t_act.add_tactical_routing()
+    t_act.add_fleet_safe_routing()
+    t_act.add_survival_economy()
+    with pytest.raises(ValueError, match="missing loot wait actions"):
+        t_act.add_loot_wait()
+
+    keep_idx = [i for i, k in enumerate(ftl_schema.kinds) if k != "projectile"]
+    trim_kind = layout.Schema(
+        kinds=tuple(ftl_schema.kinds[i] for i in keep_idx),
+        fields=tuple(ftl_schema.fields[i] for i in keep_idx),
+        acts=ftl_schema.acts,
+        slots=ftl_schema.slots,
+        situations=ftl_schema.situations,
+        names=ftl_schema.names,
+        hidden=ftl_schema.hidden,
+        bundle=ftl_schema.bundle,
+    )
+    t_kind = Net(trim_kind, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    _add_v12_stack(t_kind, bundle)
+    t_kind.add_combat_readiness()
+    t_kind.add_tactical_routing()
+    t_kind.add_fleet_safe_routing()
+    t_kind.add_survival_economy()
+    with pytest.raises(ValueError, match="missing loot wait record kinds"):
+        t_kind.add_loot_wait()
+
+    # Plain schema (no priors) and parent->child bundle lineage compatibility on v17!
+    plain_schema = encode.schema(None, hidden=27, names=bundle.capacity)
+    pnet = Net(plain_schema, width=16, layers=1, heads=2, readout="ship", two_stage=True)
+    for fn in (
+        pnet.add_room_links,
+        pnet.add_route_distance,
+        pnet.add_repair_crew,
+        pnet.add_center_rooms,
+        pnet.add_oxygen_response,
+        pnet.add_split_critic,
+        pnet.add_crew_survival,
+        pnet.add_atmosphere_safety,
+    ):
+        fn()
+    pnet.add_bounded_safety(burning_sound_id=7)
+    pnet.add_combat_readiness()
+    pnet.add_tactical_routing()
+    pnet.add_fleet_safe_routing()
+    pnet.add_survival_economy()
+    pnet.add_loot_wait()
+    p_rest = model.restore(model.checkpoint(pnet), plain_schema)
+    assert p_rest.loot_wait is True and p_rest.burning_sound_id == 7
+
+    sounds = priors_mod.sound_labels()
+    parent_tables = _lineage_tables()
+    parent = build_from_objects(parent_tables, sounds=sounds, capacity=256)
+    child_tables = copy.deepcopy(parent_tables)
+    child_tables["events"]["events"]["left"]["effects"] = [{"kind": "removeCrew", "text": {"en": "Cedar clone"}}]
+    child = build_from_objects(child_tables, sounds=sounds, parent_manifest=parent.manifest, capacity=256)
+    p_sch, c_sch = encode.schema(parent, hidden=27), encode.schema(child, hidden=27)
+    parent_v17 = Net(p_sch, width=16, layers=1, heads=2, priors=parent, readout="ship", two_stage=True)
+    _add_v12_stack(parent_v17, parent)
+    parent_v17.add_combat_readiness()
+    parent_v17.add_tactical_routing()
+    parent_v17.add_fleet_safe_routing()
+    parent_v17.add_survival_economy()
+    parent_v17.add_loot_wait()
+    child_v17 = model.restore(model.checkpoint(parent_v17), c_sch, priors=child)
+    assert child_v17.loot_wait is True and child_v17.schema == c_sch
+    obs_lin = visible.mask(situated())
+    offers_lin = candidates.candidates(obs_lin) or [{"type": "advance_short"}]
+    f_p = encode.encode_decision(obs_lin, offers_lin, parent, schema=p_sch).frame
+    f_c = encode.encode_decision(obs_lin, offers_lin, child, schema=c_sch).frame
+    with torch.no_grad():
+        assert torch.equal(parent_v17.scores(see([f_p], p_sch)), child_v17.scores(see([f_c], c_sch)))
+
+
+def test_v18_action_score_checkpoint_isolation_bounds_and_orthogonality():
+    from ftlenv import candidates, visible
+    from test_fullgame import synthetic_bundle
+
+    from learn import encode, ppo
+    from learn import priors as priors_mod
+    from learn.priors import build_from_objects
+    from tests.test_visible import ship, situated
+
+    ppo.pin()
+    bundle = synthetic_bundle(oxygen=True, medbay=True, doors=True)
+    ftl_schema = encode.schema(bundle, hidden=27)
+
+    # Prerequisite check + zero RNG draws + zero dead params.
+    torch.manual_seed(1818)
+    net16 = Net(ftl_schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    _add_v12_stack(net16, bundle)
+    net16.add_combat_readiness()
+    net16.add_tactical_routing()
+    net16.add_fleet_safe_routing()
+    with pytest.raises(ValueError, match="action score requires survival economy"):
+        net16.add_action_score()
+    net16.add_survival_economy()
+    v16_ckpt = model.checkpoint(net16)
+    assert "action_score" not in v16_ckpt and "score_bound" not in v16_ckpt
+
+    torch.manual_seed(1818)
+    net18 = Net(ftl_schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    _add_v12_stack(net18, bundle)
+    net18.add_combat_readiness()
+    net18.add_tactical_routing()
+    net18.add_fleet_safe_routing()
+    net18.add_survival_economy()
+    rng_before = torch.random.get_rng_state()
+    net18.add_action_score()
+    assert torch.equal(rng_before, torch.random.get_rng_state())
+    with pytest.raises(ValueError, match="can only be added once"):
+        net18.add_action_score()
+
+    assert net18.action_score is True and net18.loot_wait is False
+    assert net18.score_bound == model.ACTION_SCORE_BOUND == 2.5
+    assert "score.2.weight" not in net18.state_dict() and "score.2.bias" not in net18.state_dict()
+    assert "action_score_head.weight" in net18.state_dict()
+    assert net18.action_score_head.weight.shape == (net18.num_kinds, 2 * net18.width)
+    assert torch.equal(net18.action_score_head.weight, torch.zeros_like(net18.action_score_head.weight))
+    for k, v in net16.state_dict().items():
+        if not k.startswith("score.2."):
+            assert torch.equal(net18.state_dict()[k], v)
+
+    # Disjoint param_groups covering 100% of parameters with action_score_head in policy_head.
+    pg = net18.param_groups()
+    all_pg_ids = [id(p) for g in pg for p in g]
+    all_param_ids = [id(p) for _, p in net18.named_parameters()]
+    assert len(all_pg_ids) == len(set(all_pg_ids)) == len(all_param_ids)
+    assert set(all_pg_ids) == set(all_param_ids)
+    assert id(net18.action_score_head.weight) in {id(p) for p in pg.policy_head}
+
+    # Orthogonal composition with v17 (--loot-wait) in EITHER call order gives bit-identical models.
+    torch.manual_seed(1818)
+    net18_ab = Net(ftl_schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    _add_v12_stack(net18_ab, bundle)
+    net18_ab.add_combat_readiness()
+    net18_ab.add_tactical_routing()
+    net18_ab.add_fleet_safe_routing()
+    net18_ab.add_survival_economy()
+    net18_ab.add_action_score()
+    net18_ab.add_loot_wait()
+
+    torch.manual_seed(1818)
+    net18_ba = Net(ftl_schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    _add_v12_stack(net18_ba, bundle)
+    net18_ba.add_combat_readiness()
+    net18_ba.add_tactical_routing()
+    net18_ba.add_fleet_safe_routing()
+    net18_ba.add_survival_economy()
+    net18_ba.add_loot_wait()
+    net18_ba.add_action_score()
+
+    assert list(net18_ab.state_dict().keys()) == list(net18_ba.state_dict().keys())
+    for k, v in net18_ab.state_dict().items():
+        assert torch.equal(net18_ba.state_dict()[k], v)
+
+    # Build two real encoded frames:
+    #   Row 0: non-combat frame offering multiple upgrades + multiple power_ups + singleton close_windows.
+    #   Row 1: O2-broken combat frame offering multiple moves (2 O2 dispatch + non-O2 moves) + multiple aims.
+    obs_econ = visible.mask(situated())
+    obs_econ["player"]["scrap"] = 120
+    sys_ids = [s["id"] for s in obs_econ["player"]["systems"]]
+    offers_econ = [
+        {"type": "upgrade", "system": sys_ids[0]},
+        {"type": "upgrade", "system": sys_ids[1]},
+        {"type": "power", "system": sys_ids[0], "level": obs_econ["player"]["systems"][0]["power"] + 1},
+        {"type": "power", "system": sys_ids[1], "level": obs_econ["player"]["systems"][1]["power"] + 1},
+        {"type": "close_windows"},
+    ]
+    f_econ = encode.encode_decision(obs_econ, offers_econ, bundle, schema=ftl_schema, directional_airlocks=True).frame
+
+    obs_o2 = visible.mask(situated(enemy=ship(name="Box")))
+    obs_o2["enemy"]["hostile"] = True
+    obs_o2["enemy"]["destroyed"] = False
+    base_sys = obs_o2["player"]["systems"][0]
+    o2_room = obs_o2["player"]["rooms"][-1]["id"]
+    other_room = obs_o2["player"]["rooms"][0]["id"]
+    obs_o2["player"]["rooms"][-1]["oxygen"] = 80
+    obs_o2["player"]["rooms"][0]["oxygen"] = 80
+    obs_o2["player"]["systems"][0]["id"] = 6
+    obs_o2["player"]["systems"][0]["name"] = "pilot"
+    obs_o2["player"]["systems"][0]["room"] = other_room
+    obs_o2["player"]["systems"][0]["manned"] = 1
+    obs_o2["player"]["systems"].append(
+        dict(
+            base_sys,
+            id=2,
+            name="oxygen",
+            room=o2_room,
+            health=0,
+            max_health=1,
+            power=0,
+            effective_power=0,
+            functioning=False,
+        )
+    )
+    obs_o2["player"]["crew"] = obs_o2["player"]["crew"][:2]
+    for idx, member in enumerate(obs_o2["player"]["crew"]):
+        member["room"] = other_room
+        member["health"] = 100
+        member["manning"] = idx == 0
+    e_rooms = [r["id"] for r in obs_o2["enemy"]["rooms"]]
+    offers_o2 = [
+        {"type": "move", "crew": 0, "room": o2_room},
+        {"type": "move", "crew": 1, "room": o2_room},
+        {"type": "move", "crew": 1, "room": other_room},
+        {"type": "aim", "slot": 0, "room": e_rooms[0], "autofire": False},
+        {"type": "aim", "slot": 0, "room": e_rooms[-1], "autofire": False},
+    ]
+    f_o2 = encode.encode_decision(obs_o2, offers_o2, bundle, schema=ftl_schema, directional_airlocks=True).frame
+    seen = see([f_econ, f_o2], ftl_schema)
+    assert int(seen.survival_oxygen_signals[1, 0, 0].item()) == 1
+    assert int(seen.survival_oxygen_signals[1, 1, 0].item()) == 1
+    assert int(seen.survival_oxygen_signals[1, 2, 0].item()) == 0
+    assert int(seen.survival_oxygen_signals[1, 0, 2].item()) == 1  # crew 0 is pilot -> exercises pilot relief!
+
+    # Step-0 cand_logits == 0 on offered and -inf on padded; matches v16 with zeroed score.2 bit-for-bit.
+    net16_zero = copy.deepcopy(net16)
+    with torch.no_grad():
+        net16_zero.score[2].weight.zero_()
+        net16_zero.score[2].bias.zero_()
+        rec18, whole18 = net18.read(seen)
+        cl0 = net18._cand_logits(seen, rec18, whole18)
+        assert torch.equal(cl0[seen.offered], torch.zeros_like(cl0[seen.offered]))
+        assert bool(torch.isneginf(cl0[~seen.offered]).all())
+        torch.testing.assert_close(net18.scores(seen), net16_zero.scores(seen), atol=1e-6, rtol=0.0)
+        assert torch.equal(net18_ab.scores(seen), net18_ba.scores(seen))
+
+    # Exact cross-kind gradient isolation (power_up -> upgrade == 0; aim -> move == 0).
+    up_id = ftl_schema.act("upgrade")
+    pu_id = ftl_schema.act("power_up")
+    mv_id = ftl_schema.act("move")
+    aim_id = ftl_schema.act("aim")
+    close_id = ftl_schema.act("close")
+
+    net18.zero_grad()
+    lp = net18.scores(seen)
+    pu_pos = int(torch.where(seen.offered[0] & (seen.acts[0] == pu_id))[0][0])
+    lp[0, pu_pos].backward()
+    assert float(net18.action_score_head.weight.grad[pu_id].abs().sum().item()) > 0.0
+    assert float(net18.action_score_head.weight.grad[up_id].abs().max().item()) == 0.0
+    assert float(net18.action_score_head.weight.grad[mv_id].abs().max().item()) == 0.0
+
+    net18.zero_grad()
+    lp = net18.scores(seen)
+    aim_pos = int(torch.where(seen.offered[1] & (seen.acts[1] == aim_id))[0][0])
+    (-lp[1, aim_pos]).backward()
+    assert float(net18.action_score_head.weight.grad[aim_id].abs().sum().item()) > 0.0
+    assert float(net18.action_score_head.weight.grad[mv_id].abs().max().item()) == 0.0
+    assert float(net18.action_score_head.weight.grad[up_id].abs().max().item()) == 0.0
+
+    # Residual entropy regularization: zero gradient to action_score_head at step 0 (no prior erosion),
+    # nonzero pull toward 0 once action_score_head moves off 0, exact Shannon h_total, and NaN propagation.
+    net18.zero_grad()
+    pv0 = net18.policy_and_values(seen)
+    probs0 = torch.where(seen.offered, pv0.log_p.detach().exp(), torch.zeros_like(pv0.log_p))
+    safe_lp0 = torch.where(seen.offered, pv0.log_p.detach(), torch.zeros_like(pv0.log_p))
+    torch.testing.assert_close(pv0.h_total.detach(), -(probs0 * safe_lp0).sum(dim=-1), atol=1e-6, rtol=0.0)
+    pv0.h_loss.sum().backward()
+    assert float(net18.action_score_head.weight.grad.abs().max().item()) == 0.0
+
+    bad_cand = torch.zeros_like(seen.acts, dtype=torch.float32)
+    bad_cand[0, 0] = float("-inf")
+    _, bad_ht, _, _, bad_hl = model.two_stage_distribution(
+        torch.zeros((2, net18.num_kinds)),
+        bad_cand,
+        seen.acts,
+        seen.offered,
+        net18.num_kinds,
+        entropy_cand_logits=torch.zeros_like(bad_cand),
+    )
+    assert torch.isnan(bad_ht[0]) and torch.isnan(bad_hl[0])
+    assert torch.isfinite(bad_ht[1]) and torch.isfinite(bad_hl[1])
+
+    # Under huge random weights: strict (-2.5, +2.5) bound, singleton kind == 0, finite-diff exactness,
+    # and pilot relief preserves total dispatch probability within move.
+    with torch.no_grad():
+        gen = torch.Generator().manual_seed(42)
+        net18.action_score_head.weight.copy_(torch.randn(net18.action_score_head.weight.shape, generator=gen) * 100.0)
+        rec_big, whole_big = net18.read(seen)
+        cl_big = net18._cand_logits(seen, rec_big, whole_big)
+        assert bool((cl_big[seen.offered].abs() <= model.ACTION_SCORE_BOUND).all())
+        assert bool(torch.isneginf(cl_big[~seen.offered]).all())
+        close_pos = int(torch.where(seen.offered[0] & (seen.acts[0] == close_id))[0][0])
+        assert cl_big[0, close_pos].item() == 0.0
+
+        # Pilot relief invariance: varying oxygen_response.bias[2] keeps total dispatch prob & P(move) fixed.
+        net18.action_score_head.weight.mul_(0.003)
+        lp_before = net18.scores(seen)
+        p_disp_before = lp_before[1, :2].exp().sum().item()
+        p_mv_before = lp_before[1, :3].exp().sum().item()
+        old_relief = net18.oxygen_response.bias[2].item()
+        net18.oxygen_response.bias[2].fill_(old_relief + 1.5)
+        lp_after = net18.scores(seen)
+        p_disp_after = lp_after[1, :2].exp().sum().item()
+        p_mv_after = lp_after[1, :3].exp().sum().item()
+        net18.oxygen_response.bias[2].fill_(old_relief)
+        assert p_disp_after == pytest.approx(p_disp_before, abs=1e-6)
+        assert p_mv_after == pytest.approx(p_mv_before, abs=1e-6)
+
+    # Once action_score_head is nonzero, h_loss actively regularizes offered multi-candidate kinds back toward 0.
+    net18.zero_grad()
+    net18.policy_and_values(seen).h_loss.sum().backward()
+    assert float(net18.action_score_head.weight.grad[up_id].abs().sum().item()) > 0.0
+    assert float(net18.action_score_head.weight.grad[mv_id].abs().sum().item()) > 0.0
+    assert float(net18.action_score_head.weight.grad[close_id].abs().max().item()) == 0.0
+
+    # Exact autograd vs central finite difference in float64.
+    net18_d = copy.deepcopy(net18).double()
+    seen_d = model.Seen(
+        **{
+            f.name: (
+                getattr(seen, f.name).double() if getattr(seen, f.name).is_floating_point() else getattr(seen, f.name)
+            )
+            for f in model.fields(model.Seen)
+        }
+    )
+    net18_d.zero_grad()
+    lp_d = net18_d.scores(seen_d)
+    (lp_d[0, 0] + lp_d[1, 0]).backward()
+    for kid in (up_id, mv_id):
+        ag = net18_d.action_score_head.weight.grad[kid, 0].item()
+        eps = 1e-6
+        with torch.no_grad():
+            net18_d.action_score_head.weight[kid, 0] += eps
+            fp = (net18_d.scores(seen_d)[0, 0] + net18_d.scores(seen_d)[1, 0]).item()
+            net18_d.action_score_head.weight[kid, 0] -= 2 * eps
+            fm = (net18_d.scores(seen_d)[0, 0] + net18_d.scores(seen_d)[1, 0]).item()
+            net18_d.action_score_head.weight[kid, 0] += eps
+        assert ag == pytest.approx((fp - fm) / (2 * eps), abs=1e-7)
+
+    # Checkpoint save/restore for v18 (loot_wait=False) and v18 (loot_wait=True) + tamper rejections.
+    v18_ckpt = model.checkpoint(net18)
+    assert v18_ckpt["version"] == model.ACTION_SCORE_VERSION == 18
+    assert v18_ckpt["action_score"] is True and v18_ckpt["score_bound"] == 2.5
+    assert "loot_wait" not in v18_ckpt and v18_ckpt["survival_economy"] is True
+    r18 = model.restore(v18_ckpt, ftl_schema, priors=bundle)
+    assert r18.action_score is True and r18.loot_wait is False and r18.score_bound == 2.5
+    assert torch.equal(r18.scores(seen), net18.scores(seen))
+
+    v18_lw_ckpt = model.checkpoint(net18_ab)
+    assert v18_lw_ckpt["version"] == model.ACTION_SCORE_VERSION == 18
+    assert (
+        v18_lw_ckpt["action_score"] is True and v18_lw_ckpt["loot_wait"] is True and v18_lw_ckpt["score_bound"] == 2.5
+    )
+    r18_lw = model.restore(v18_lw_ckpt, ftl_schema, priors=bundle)
+    assert r18_lw.action_score is True and r18_lw.loot_wait is True and r18_lw.score_bound == 2.5
+    assert torch.equal(r18_lw.scores(seen), net18_ab.scores(seen))
+
+    # v16 & v17 still restore cleanly alongside v18.
+    r16 = model.restore(v16_ckpt, ftl_schema, priors=bundle)
+    assert r16.survival_economy is True and r16.action_score is False and r16.loot_wait is False
+
+    for bad in (
+        v16_ckpt | {"action_score": True},
+        v16_ckpt | {"score_bound": 2.5},
+        v16_ckpt | {"version": 18},
+        v18_ckpt | {"version": 16},
+        v18_ckpt | {"version": 17},
+        v18_ckpt | {"action_score": False},
+        v18_ckpt | {"action_score": 1},
+        {k: v for k, v in v18_ckpt.items() if k != "action_score"},
+        {k: v for k, v in v18_ckpt.items() if k != "score_bound"},
+        v18_ckpt | {"score_bound": 2},
+        v18_ckpt | {"score_bound": 3.0},
+        v18_ckpt | {"score_bound": True},
+        v18_ckpt | {"score_bound": float("nan")},
+        v18_ckpt | {"loot_wait": False},
+        v18_ckpt | {"loot_wait": 1},
+        {k: v for k, v in v18_ckpt.items() if k != "survival_economy"},
+    ):
+        with pytest.raises(ValueError, match="schema mismatch"):
+            model.restore(bad, ftl_schema, priors=bundle)
+
+    bad_sd = {k: v.clone() for k, v in v18_ckpt["state_dict"].items()}
+    bad_sd["action_score_head.weight"][0, 0] = float("nan")
+    with pytest.raises(ValueError, match="nonfinite restored parameter"):
+        model.restore(v18_ckpt | {"state_dict": bad_sd}, ftl_schema, priors=bundle)
+
+    # Plain schema (no priors) and parent->child bundle lineage compatibility for v18.
+    plain_schema = encode.schema(None, hidden=27, names=bundle.capacity)
+    pnet = Net(plain_schema, width=16, layers=1, heads=2, readout="ship", two_stage=True)
+    for fn in (
+        pnet.add_room_links,
+        pnet.add_route_distance,
+        pnet.add_repair_crew,
+        pnet.add_center_rooms,
+        pnet.add_oxygen_response,
+        pnet.add_split_critic,
+        pnet.add_crew_survival,
+        pnet.add_atmosphere_safety,
+    ):
+        fn()
+    pnet.add_bounded_safety(burning_sound_id=7)
+    pnet.add_combat_readiness()
+    pnet.add_tactical_routing()
+    pnet.add_fleet_safe_routing()
+    pnet.add_survival_economy()
+    pnet.add_action_score()
+    p_rest = model.restore(model.checkpoint(pnet), plain_schema)
+    assert p_rest.action_score is True and p_rest.loot_wait is False and p_rest.score_bound == 2.5
+
+    sounds = priors_mod.sound_labels()
+    parent_tables = _lineage_tables()
+    parent = build_from_objects(parent_tables, sounds=sounds, capacity=256)
+    child_tables = copy.deepcopy(parent_tables)
+    child_tables["events"]["events"]["left"]["effects"] = [{"kind": "removeCrew", "text": {"en": "Cedar clone"}}]
+    child = build_from_objects(child_tables, sounds=sounds, parent_manifest=parent.manifest, capacity=256)
+    p_sch, c_sch = encode.schema(parent, hidden=27), encode.schema(child, hidden=27)
+    parent_v18 = Net(p_sch, width=16, layers=1, heads=2, priors=parent, readout="ship", two_stage=True)
+    _add_v12_stack(parent_v18, parent)
+    parent_v18.add_combat_readiness()
+    parent_v18.add_tactical_routing()
+    parent_v18.add_fleet_safe_routing()
+    parent_v18.add_survival_economy()
+    parent_v18.add_action_score()
+    child_v18 = model.restore(model.checkpoint(parent_v18), c_sch, priors=child)
+    assert child_v18.action_score is True and child_v18.loot_wait is False and child_v18.schema == c_sch
+    obs_lin = visible.mask(situated())
+    offers_lin = candidates.candidates(obs_lin) or [{"type": "advance_short"}]
+    f_p = encode.encode_decision(obs_lin, offers_lin, parent, schema=p_sch).frame
+    f_c = encode.encode_decision(obs_lin, offers_lin, child, schema=c_sch).frame
+    with torch.no_grad():
+        assert torch.equal(parent_v18.scores(see([f_p], p_sch)), child_v18.scores(see([f_c], c_sch)))

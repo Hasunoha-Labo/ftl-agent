@@ -132,6 +132,21 @@ per-segment capped macro critic weighting (cap 8.0), decouple_clip=True,
 grader_rate 1.5e-4, macro_grader_rate 1e-4, grader_epochs 1,
 critic_warmup_updates 3, and entropy 0.005. Requires --split-critic and
 --survival-economy.
+
+--loot-wait (v17) adds a fixed -log(32) logit shift against opening the map
+(open_map, open_sector_map) and departing (jump, next_sector when map is open)
+on visibly safe post-kill frames while a destroyed enemy ship is still hostile,
+with zero new trainable parameters. Requires --survival-economy and
+--directional-airlocks.
+
+--action-score (v18) replaces the shared unbounded candidate scorer output with
+a zero-initialized per-action-kind linear head (ActionScoreHead: nn.Embedding(
+num_kinds, 2*width)) centered per (frame, action_kind) and smoothly bounded by
+2.5*tanh(centered/2.5), decouples Stage-1 kind_logits bonus deltas from base
+candidate scores, and regularizes within-kind entropy on base candidate logits
+so neither cross-kind policy gradients nor entropy erode domain priors. Requires
+--survival-economy and --directional-airlocks; orthogonally composable with
+--loot-wait.
 """
 
 import argparse
@@ -593,6 +608,100 @@ def _check_safety_arch_flags(args, resuming, split):
             ),
             resuming,
         )
+    loot_wait = getattr(args, "loot_wait", None)
+    if loot_wait is not None and type(loot_wait) is not bool:
+        raise ValueError("--loot-wait requires a boolean")
+    if loot_wait is True:
+        _check_prereq_false(
+            "--loot-wait",
+            (
+                (
+                    "split critic",
+                    split,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
+                    "--bounded-safety, --atmosphere-safety, --crew-survival and --split-critic",
+                ),
+                (
+                    "crew survival",
+                    crew_survival,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
+                    "--bounded-safety, --atmosphere-safety and --crew-survival",
+                ),
+                (
+                    "atmosphere safety",
+                    atmosphere_safety,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
+                    "--bounded-safety and --atmosphere-safety",
+                ),
+                (
+                    "bounded safety",
+                    bounded_safety,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness "
+                    "and --bounded-safety",
+                ),
+                (
+                    "combat readiness",
+                    combat_readiness,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing and --combat-readiness",
+                ),
+                (
+                    "tactical routing",
+                    tactical_routing,
+                    "--survival-economy, --fleet-safe-routing and --tactical-routing",
+                ),
+                ("fleet safe routing", fleet_safe_routing, "--survival-economy and --fleet-safe-routing"),
+                ("survival economy", survival_economy, "--survival-economy"),
+                ("directional airlocks", args.directional_airlocks, "--directional-airlocks"),
+            ),
+            resuming,
+        )
+    action_score = getattr(args, "action_score", None)
+    if action_score is not None and type(action_score) is not bool:
+        raise ValueError("--action-score requires a boolean")
+    if action_score is True:
+        _check_prereq_false(
+            "--action-score",
+            (
+                (
+                    "split critic",
+                    split,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
+                    "--bounded-safety, --atmosphere-safety, --crew-survival and --split-critic",
+                ),
+                (
+                    "crew survival",
+                    crew_survival,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
+                    "--bounded-safety, --atmosphere-safety and --crew-survival",
+                ),
+                (
+                    "atmosphere safety",
+                    atmosphere_safety,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
+                    "--bounded-safety and --atmosphere-safety",
+                ),
+                (
+                    "bounded safety",
+                    bounded_safety,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness "
+                    "and --bounded-safety",
+                ),
+                (
+                    "combat readiness",
+                    combat_readiness,
+                    "--survival-economy, --fleet-safe-routing, --tactical-routing and --combat-readiness",
+                ),
+                (
+                    "tactical routing",
+                    tactical_routing,
+                    "--survival-economy, --fleet-safe-routing and --tactical-routing",
+                ),
+                ("fleet safe routing", fleet_safe_routing, "--survival-economy and --fleet-safe-routing"),
+                ("survival economy", survival_economy, "--survival-economy"),
+                ("directional airlocks", args.directional_airlocks, "--directional-airlocks"),
+            ),
+            resuming,
+        )
 
 
 def _check_split_settlement_flags(args, resuming):
@@ -826,6 +935,50 @@ def _directional_airlocks(requested, payload):
     return stored
 
 
+_BOOL_ARCH_FIELDS = (
+    "center_rooms",
+    "split_critic",
+    "bounded_safety",
+    "combat_readiness",
+    "tactical_routing",
+    "fleet_safe_routing",
+    "survival_economy",
+    "loot_wait",
+    "action_score",
+)
+_STRICT_CONFIG_ARCH_FIELDS = (
+    "repair_crew",
+    "center_rooms",
+    "oxygen_response",
+    "split_critic",
+    "crew_survival",
+    "atmosphere_safety",
+    "bounded_safety",
+    "combat_readiness",
+    "tactical_routing",
+    "fleet_safe_routing",
+    "survival_economy",
+    "loot_wait",
+    "action_score",
+)
+_ARCH_FIELDS = (
+    "room_links",
+    "route_distance",
+    *_STRICT_CONFIG_ARCH_FIELDS,
+)
+
+
+def _feature_enabled(net, field):
+    return getattr(net, field) if field in _BOOL_ARCH_FIELDS else getattr(net, field) is not None
+
+
+def _check_config_model_feature(source, net, field, *, where="checkpoint"):
+    enabled = _feature_enabled(net, field)
+    unexpected = field in _STRICT_CONFIG_ARCH_FIELDS and not enabled and field in source
+    if source.get(field, False) is not enabled or unexpected:
+        raise ValueError(f"{field.replace('_', ' ')} settings differ between {where} config and model")
+
+
 def _configure_architecture(args, net, payload, config, *, priors=None):
     for field, add in (
         ("room_links", net.add_room_links),
@@ -841,45 +994,14 @@ def _configure_architecture(args, net, payload, config, *, priors=None):
         ("tactical_routing", net.add_tactical_routing),
         ("fleet_safe_routing", net.add_fleet_safe_routing),
         ("survival_economy", net.add_survival_economy),
+        ("loot_wait", net.add_loot_wait),
+        ("action_score", net.add_action_score),
     ):
         label = field.replace("_", " ")
         requested = getattr(args, field, None)
-        enabled = (
-            getattr(net, field)
-            if field
-            in (
-                "center_rooms",
-                "split_critic",
-                "bounded_safety",
-                "combat_readiness",
-                "tactical_routing",
-                "fleet_safe_routing",
-                "survival_economy",
-            )
-            else getattr(net, field) is not None
-        )
+        enabled = _feature_enabled(net, field)
         if "config" in payload:
-            source = payload["config"]
-            unexpected = (
-                field
-                in (
-                    "repair_crew",
-                    "center_rooms",
-                    "oxygen_response",
-                    "split_critic",
-                    "crew_survival",
-                    "atmosphere_safety",
-                    "bounded_safety",
-                    "combat_readiness",
-                    "tactical_routing",
-                    "fleet_safe_routing",
-                    "survival_economy",
-                )
-                and not enabled
-                and field in source
-            )
-            if source.get(field, False) is not enabled or unexpected:
-                raise ValueError(f"{label} settings differ between checkpoint config and model")
+            _check_config_model_feature(payload["config"], net, field, where="checkpoint")
         if requested and not enabled:
             # A run archive is never an architecture conversion source, even at step zero.
             if payload.keys() - {"model", "provenance"}:
@@ -893,11 +1015,18 @@ def _configure_architecture(args, net, payload, config, *, priors=None):
             config[field] = True
 
 
-def _restore_run(original, runs, state, progress, config):
+def _restore_run(original, runs, state, progress, config, *, schema, bundle):
     old = progress["config"]
     if file_hash(state / "initial.pt") != progress["initial_sha256"]:
         raise ValueError("initial checkpoint changed")
-    initial = torch.load(state / "initial.pt", map_location="cpu", weights_only=True)["config"]
+    initial_payload = torch.load(state / "initial.pt", map_location="cpu", weights_only=True)
+    if (
+        not isinstance(initial_payload, dict)
+        or not isinstance(initial_payload.get("config"), dict)
+        or not isinstance(initial_payload.get("model"), dict)
+    ):
+        raise ValueError("invalid initial checkpoint")
+    initial = initial_payload["config"]
     if initial.get("directional_airlocks") is not old.get("directional_airlocks"):
         raise ValueError("resume conditions changed: directional airlocks")
     for field in (
@@ -914,6 +1043,8 @@ def _restore_run(original, runs, state, progress, config):
         "tactical_routing",
         "fleet_safe_routing",
         "survival_economy",
+        "loot_wait",
+        "action_score",
         "stow_guard",
         "power_guard",
         "zero_actor_baseline",
@@ -932,6 +1063,28 @@ def _restore_run(original, runs, state, progress, config):
     ):
         if not _strict_field_equal(initial.get(field), old.get(field)) or (field in initial) != (field in old):
             raise ValueError(f"resume conditions changed: {field.replace('_', ' ')}")
+    initial_model = initial_payload["model"]
+    progress_model = progress["model"]
+    initial_net = model.restore(initial_model, schema, priors=bundle)
+    check_policy(initial_net)
+    for field in _ARCH_FIELDS:
+        _check_config_model_feature(initial, initial_net, field, where="initial checkpoint")
+    for key in (
+        "version",
+        "width",
+        "layers",
+        "heads",
+        "readout",
+        "two_stage",
+        "burning_sound_id",
+        "loot_wait",
+        "action_score",
+        "score_bound",
+    ):
+        if not _strict_field_equal(initial_model.get(key), progress_model.get(key)) or (key in initial_model) != (
+            key in progress_model
+        ):
+            raise ValueError(f"resume conditions changed: initial model {key.replace('_', ' ')}")
     verified = _verified_rows(runs, progress, original, config["git"], config["machine"])
     pending = state / "pending.json"
     if pending.exists():
@@ -1135,6 +1288,52 @@ def _require_split_critic(config, net):
                 and n.fleet_safe_routing
             ),
         ),
+        (
+            "loot_wait",
+            (
+                "--survival-economy",
+                "--fleet-safe-routing",
+                "--tactical-routing",
+                "--combat-readiness",
+                "--bounded-safety",
+                "--atmosphere-safety",
+                "--crew-survival",
+                "--split-critic",
+            ),
+            lambda n: (
+                n.split_critic
+                and n.crew_survival is not None
+                and n.atmosphere_safety is not None
+                and n.bounded_safety
+                and n.combat_readiness
+                and n.tactical_routing
+                and n.fleet_safe_routing
+                and n.survival_economy
+            ),
+        ),
+        (
+            "action_score",
+            (
+                "--survival-economy",
+                "--fleet-safe-routing",
+                "--tactical-routing",
+                "--combat-readiness",
+                "--bounded-safety",
+                "--atmosphere-safety",
+                "--crew-survival",
+                "--split-critic",
+            ),
+            lambda n: (
+                n.split_critic
+                and n.crew_survival is not None
+                and n.atmosphere_safety is not None
+                and n.bounded_safety
+                and n.combat_readiness
+                and n.tactical_routing
+                and n.fleet_safe_routing
+                and n.survival_economy
+            ),
+        ),
     )
     for key, reqs, ok in arch_chain:
         if config.get(key):
@@ -1253,7 +1452,11 @@ def _launch(args, runs, state, git, bundle, command):
         optim.grader.load_state_dict(progress["grader"])
         draws.set_state(progress["draws"])
         shuffle.set_state(progress["shuffle"])
-    verified = _restore_run(original, runs, state, progress, config) if original is not None else []
+    verified = (
+        _restore_run(original, runs, state, progress, config, schema=schema, bundle=bundle)
+        if original is not None
+        else []
+    )
 
     def update(batch):
         grader_only = len(progress["cohorts"]) < settings.critic_warmup_updates
@@ -1601,6 +1804,19 @@ def main(argv=None):
         "explore_routing (log(3), log(4)), 5-channel economy_guidance, storm-safe FTL-engine power recovery, "
         "and full visible borrowed V_macro_B; requires --fleet-safe-routing and --directional-airlocks, "
         "default: inherit or off)",
+    )
+    parser.add_argument(
+        "--loot-wait",
+        action=argparse.BooleanOptionalAction,
+        help="add v17 fixed -log(32) post-kill map-open/departure logit shift on visibly safe frames with zero "
+        "new parameters (requires --survival-economy and --directional-airlocks, default: inherit or off)",
+    )
+    parser.add_argument(
+        "--action-score",
+        action=argparse.BooleanOptionalAction,
+        help="add v18 zero-initialized per-action-kind bounded candidate scoring (2.5*tanh centered per kind) "
+        "decoupled from Stage-1 kind deltas (requires --survival-economy and --directional-airlocks, "
+        "orthogonally composable with --loot-wait, default: inherit or off)",
     )
     parser.add_argument(
         "--directional-airlocks",
