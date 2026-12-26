@@ -5464,12 +5464,15 @@ def test_v16_survival_economy_crew_signals_unit(atmosphere):
     np.testing.assert_array_equal(p_feats, s_feats)
 
 
-def test_v16_survival_economy_routing_unit(atmosphere):
+@pytest.fixture
+def survival_map(atmosphere):
     from test_fullgame import route_map
 
     bundle, schema, base_obs = _v14_ship_fixture(atmosphere)
 
-    def map_frame(*, here=1, fuel=10, fx=-500.0, fleet_flags=(False, False, False, False, False), scrap=50, hull=30):
+    def map_frame(
+        *, here=1, fuel=10, fx=-500.0, fleet_flags=(False, False, False, False, False), scrap=50, hull=30, combat=False
+    ):
         raw = route_map()
         raw["map"].update(
             sector=0,
@@ -5558,7 +5561,7 @@ def test_v16_survival_economy_routing_unit(atmosphere):
         )
         o = copy.deepcopy(base_obs)
         o["map"] = visible.mask(raw)["map"]
-        o["player"].update(fuel=fuel, scrap=scrap, hull=hull)
+        o["player"].update(fuel=fuel, scrap=scrap, hull=hull, intruder_alert=combat)
         offers = [
             {"type": "jump", "beacon": 0, "arrive": False},  # backward (-1)
             {"type": "jump", "beacon": 2, "arrive": False},  # neutral unvisited store (0)
@@ -5567,6 +5570,11 @@ def test_v16_survival_economy_routing_unit(atmosphere):
         ]
         return encode.encode_decision(o, offers, bundle, schema=schema, directional_airlocks=True).frame, offers
 
+    return bundle, schema, map_frame
+
+
+def test_v16_survival_economy_routing_unit(survival_map):
+    _, schema, map_frame = survival_map
     # Explore mode: +1 -> +0.25, 0 -> 0.0, -1 -> -1.0; fleet_safe_routing stays +1.0!
     f_exp, offers = map_frame(here=1, fuel=10, fx=-500.0, fleet_flags=(True, False, False, False, False))
     p15, a15, e15, fa15 = fleet_safe_routing([f_exp], schema, len(offers))
@@ -6600,6 +6608,27 @@ def test_v17_loot_wait_frame_flags_all_conditions_and_fail_closed(atmosphere):
         assert loot_wait_frame_flags([fp], schema)[0].tolist() == want
 
 
+def _survival_net(bundle, schema):
+    net16 = model.Net(schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
+    for fn in (
+        net16.add_room_links,
+        net16.add_route_distance,
+        net16.add_repair_crew,
+        net16.add_center_rooms,
+        net16.add_oxygen_response,
+        net16.add_split_critic,
+        net16.add_crew_survival,
+        net16.add_atmosphere_safety,
+    ):
+        fn()
+    net16.add_bounded_safety(priors=bundle)
+    net16.add_combat_readiness()
+    net16.add_tactical_routing()
+    net16.add_fleet_safe_routing()
+    net16.add_survival_economy()
+    return net16
+
+
 def test_v17_loot_wait_policy_shift_burning_within_kind_noop_and_invariance(atmosphere):
     bundle, schema, *_ = atmosphere
 
@@ -6668,23 +6697,7 @@ def test_v17_loot_wait_policy_shift_burning_within_kind_noop_and_invariance(atmo
 
     ppo.pin()
     torch.manual_seed(202617)
-    net16 = model.Net(schema, width=16, layers=1, heads=2, priors=bundle, readout="ship", two_stage=True)
-    for fn in (
-        net16.add_room_links,
-        net16.add_route_distance,
-        net16.add_repair_crew,
-        net16.add_center_rooms,
-        net16.add_oxygen_response,
-        net16.add_split_critic,
-        net16.add_crew_survival,
-        net16.add_atmosphere_safety,
-    ):
-        fn()
-    net16.add_bounded_safety(priors=bundle)
-    net16.add_combat_readiness()
-    net16.add_tactical_routing()
-    net16.add_fleet_safe_routing()
-    net16.add_survival_economy()
+    net16 = _survival_net(bundle, schema)
 
     net17 = copy.deepcopy(net16)
     rng_before = torch.random.get_rng_state()
@@ -6746,3 +6759,100 @@ def test_v17_loot_wait_policy_shift_burning_within_kind_noop_and_invariance(atmo
         _ = prng.permutation(len(f.kinds))
         c_perm = prng.permutation(len(f.acts))
         torch.testing.assert_close(perm_s[row_idx, : len(c_perm)], pv17.log_p[row_idx, c_perm], atol=1e-5, rtol=1e-5)
+
+
+def test_v19_forward_progress_matches_isolated_explore_change_and_gradients(survival_map):
+    bundle, schema, map_frame = survival_map
+    frames = [
+        map_frame(**options)[0]
+        for options in (
+            {},
+            {"fleet_flags": (False, False, False, True, False)},  # Forward is outside the Explore targets.
+            {"combat": True},
+            {"fuel": 3},
+            {"fx": -200},
+            {"here": 4},
+        )
+    ]
+    seen = model.see(frames, schema)
+    base = _survival_net(bundle, schema)
+    assert base.state_combat_mask(seen).tolist() == [False, False, True, False, False, False]
+    # Reproduce the probe on v16 by replacing only the positive progress in the three Explore rows.
+    progress = seen.survival_exit_jump_progress.clone()
+    assert progress[:3].tolist() == [[-1.0, 0.0, 0.25, 0.0]] * 3
+    progress[:3, 2] = 1.0
+    assert torch.equal(progress, seen.fleet_safe_exit_jump_progress)
+    reference = replace(seen, survival_exit_jump_progress=progress)
+    net = copy.deepcopy(base)
+    rng = torch.random.get_rng_state()
+    net.add_forward_progress()
+    assert torch.equal(rng, torch.random.get_rng_state())
+    torch.testing.assert_close(net.state_dict(), base.state_dict(), rtol=0, atol=0)
+    assert net.explore_routing.bias.tolist() == pytest.approx([math.log(3), math.log(4)])
+    old = base.scores(seen)
+    scores = net.scores(seen)
+    assert torch.equal(scores[2:], old[2:])  # Combat, Rush (fuel or fleet), and exit.
+    delta = scores[:2] - old[:2]
+    torch.testing.assert_close(delta - delta[:, 3:], torch.tensor([[0, 0, 0.75 * math.log(4), 0]] * 2))
+    assert torch.equal(scores, base.scores(reference))
+    assert torch.equal(net.expect(seen), base.expect(seen))
+
+    # Move both heads away from their initial centers. Compare the actual training distribution and derivatives.
+    for n in (net, base):
+        with torch.no_grad():
+            n.route_distance.bias.add_(0.4)
+            n.explore_routing.bias.sub_(0.25)
+    actual = net.policy_and_values(seen, None)
+    expected = base.policy_and_values(reference, None)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert torch.equal(actual.log_p, net.scores(seen))
+    assert torch.equal(actual.log_p[2:], base.scores(seen)[2:])
+    for n, values in ((net, actual), (base, expected)):
+        (values.log_p[:, 2] + 0.005 * values.h_loss).sum().backward()
+        assert n.route_distance.bias.grad.abs().sum() > 0
+        assert n.explore_routing.bias.grad.abs().sum() > 0
+    for a, b in zip(net.parameters(), base.parameters(), strict=True):
+        torch.testing.assert_close(a.grad, b.grad, rtol=0, atol=0)
+
+
+def test_v19_forward_progress_checkpoint_is_exclusive_and_strict(survival_map):
+    bundle, schema, map_frame = survival_map
+    seen = model.see([map_frame()[0]], schema)
+    base = _survival_net(bundle, schema)
+    net = copy.deepcopy(base)
+    net.add_forward_progress()
+    saved = model.checkpoint(net)
+    assert saved["version"] == 19 and saved["forward_progress"] is True
+    assert torch.equal(model.restore(saved, schema, priors=bundle).scores(seen), net.scores(seen))
+    for add in (net.add_forward_progress, net.add_loot_wait, net.add_action_score):
+        with pytest.raises(ValueError):
+            add()
+    for version, extras in (
+        (16, ()),
+        (17, ("loot_wait",)),
+        (18, ("action_score",)),
+        (18, ("loot_wait", "action_score")),
+    ):
+        legacy = copy.deepcopy(base)
+        for extra in extras:
+            getattr(legacy, f"add_{extra}")()
+        payload = model.checkpoint(legacy)
+        assert payload["version"] == version and "forward_progress" not in payload
+        assert torch.equal(model.restore(payload, schema, priors=bundle).scores(seen), legacy.scores(seen))
+        if extras:
+            with pytest.raises(ValueError):
+                legacy.add_forward_progress()
+        for flag in (True, False):
+            with pytest.raises(ValueError):
+                model.restore(payload | {"forward_progress": flag}, schema, priors=bundle)
+    for bad in (
+        saved | {"forward_progress": 1},
+        saved | {"forward_progress": False},
+        saved | {"loot_wait": True},
+        saved | {"action_score": True, "score_bound": 2.5},
+        saved | {"score_bound": 2.5},
+        saved | {"version": 16},
+        *({k: v for k, v in saved.items() if k != missing} for missing in ("forward_progress", "survival_economy")),
+    ):
+        with pytest.raises(ValueError):
+            model.restore(bad, schema, priors=bundle)

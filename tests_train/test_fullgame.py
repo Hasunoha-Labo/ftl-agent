@@ -12431,7 +12431,7 @@ def test_v17_loot_wait_cli_config_resume_eval_and_settlement(local_train, tmp_pa
             assert parsed["lw"] is exp
 
 
-def test_v18_action_score_cli_config_resume_eval_and_orthogonality(local_train, tmp_path, monkeypatch):
+def _survival_training_args(local_train, tmp_path):
     ppo.pin()
     torch.manual_seed(2032)
     bundle = synthetic_bundle(oxygen=True, medbay=True, doors=True)
@@ -12442,11 +12442,10 @@ def test_v18_action_score_cli_config_resume_eval_and_orthogonality(local_train, 
     v8_net.add_repair_crew()
     v8_net.add_center_rooms()
     v8_net.add_oxygen_response()
-    bare_v8 = tmp_path / "bare_v8_for_b12.pt"
+    bare_v8 = tmp_path / "bare_v8.pt"
     torch.save({"model": model.checkpoint(v8_net), "provenance": {"source": "bare-v8"}}, bare_v8)
 
     base_args = vars(local_train) | {
-        "name": "b12-v18",
         "dry_run": True,
         "first": 1,
         "workers": 1,
@@ -12464,9 +12463,14 @@ def test_v18_action_score_cli_config_resume_eval_and_orthogonality(local_train, 
         "fleet_safe_routing": True,
         "survival_economy": True,
         "loot_wait": None,
-        "action_score": True,
         "survival_economy_settlement": True,
     }
+    return bundle, base_args
+
+
+def test_v18_action_score_cli_config_resume_eval_and_orthogonality(local_train, tmp_path, monkeypatch):
+    bundle, base_args = _survival_training_args(local_train, tmp_path)
+    base_args.update(name="b12-v18", action_score=True)
 
     # Prerequisite & type rejections for --action-score.
     for bad_combo in (
@@ -12678,3 +12682,107 @@ def test_v18_action_score_cli_config_resume_eval_and_orthogonality(local_train, 
                     ["train", "--name", "b12-parse", "--first", "1", "--episodes", "1", "--dry-run", *extra]
                 )
             assert parsed["as"] is exp
+
+
+def test_v19_forward_progress_cli_and_dependencies(local_train, tmp_path, monkeypatch):
+    _, args = _survival_training_args(local_train, tmp_path)
+    for changes in (
+        {"forward_progress": 1},
+        {"survival_economy": False, "survival_economy_settlement": None},
+        {"directional_airlocks": False},
+        {"loot_wait": True},
+        {"action_score": True},
+    ):
+        with pytest.raises(ValueError):
+            fullgame_runner._check_budget(SimpleNamespace(**(args | {"forward_progress": True} | changes)))
+
+    parsed = []
+
+    def capture(ns):
+        parsed.append(ns.forward_progress)
+        raise ValueError("stop after parsing")
+
+    monkeypatch.setattr(fullgame_runner, "_check_budget", capture)
+    for extra in ([], ["--forward-progress"], ["--no-forward-progress"]):
+        with pytest.raises(SystemExit):
+            fullgame_runner.main(["train", "--name", "parse", "--first", "1", "--episodes", "1", "--dry-run", *extra])
+    assert parsed == [None, True, False]
+
+
+def test_v19_forward_progress_training_resume_and_frozen_eval(local_train, tmp_path):
+    bundle, args = _survival_training_args(local_train, tmp_path)
+    fresh = args | {"forward_progress": True}
+    inherit = vars(local_train) | {"dry_run": True, "first": 1, "checkpoint": args["checkpoint"], "power_guard": True}
+
+    def run(folder, options, **changes):
+        state = tmp_path / folder
+        state.mkdir(exist_ok=True)
+        fullgame_runner._launch(
+            SimpleNamespace(**(options | changes)), state / "runs", state, "clean", bundle, bridge.local_command()
+        )
+        return torch.load(state / "checkpoint.pt", weights_only=True)
+
+    def assert_same_model(actual, expected):
+        assert (actual | {"state_dict": None}) == (expected | {"state_dict": None})
+        torch.testing.assert_close(actual["state_dict"], expected["state_dict"], rtol=0, atol=0)
+
+    legacy = run("legacy", args, episodes=1)
+    assert "forward_progress" not in legacy["config"] and "forward_progress" not in legacy["model"]
+    with pytest.raises(ValueError, match="fresh start"):
+        run("legacy", inherit, resume=True, episodes=2, forward_progress=True)
+    with pytest.raises(ValueError, match="requires survival economy"):
+        run("missing", fresh, survival_economy=None, survival_economy_settlement=None)
+
+    direct = run("direct", fresh)
+    initial = torch.load(tmp_path / "direct/initial.pt", weights_only=True)
+    old = torch.load(tmp_path / "legacy/initial.pt", weights_only=True)
+    assert_same_model(initial["model"], old["model"] | {"version": 19, "forward_progress": True})
+    assert initial["config"] == old["config"] | {"episodes": 4, "forward_progress": True}
+    assert direct["config"]["survival_economy_settlement"] is True
+    run("staged", fresh, episodes=1)
+    with pytest.raises(ValueError, match="cannot disable"):
+        run("staged", inherit, resume=True, episodes=4, forward_progress=False)
+    resumed = run("staged", inherit, resume=True, episodes=4)
+    assert_same_model(resumed["model"], direct["model"])
+    for key in ("picker", "grader"):
+        torch.testing.assert_close(resumed[key]["state"], direct[key]["state"], rtol=0, atol=0)
+    for key in ("draws", "shuffle"):
+        torch.testing.assert_close(resumed[key], direct[key], rtol=0, atol=0)
+
+    evaluate = inherit | {"mode": "eval", "question": "Frozen policy"}
+    for name, source in (("initial", initial), ("checkpoint", direct)):
+        path = tmp_path / "direct" / f"{name}.pt"
+        result = run(f"eval-{name}", evaluate, checkpoint=path)
+        assert result["config"]["forward_progress"] is True and result["model"]["version"] == 19
+        assert "survival_economy_settlement" not in result["config"]
+        assert_same_model(result["model"], source["model"])
+        with pytest.raises(ValueError, match="cannot disable"):
+            run("disabled", evaluate, checkpoint=path, forward_progress=False)
+
+    bad = tmp_path / "bad.pt"
+    # Explicit flags cannot repair missing settings in an archived step-zero model.
+    for damaged in (
+        {k: v for k, v in initial.items() if k != "config"},
+        initial | {"config": {k: v for k, v in initial["config"].items() if k != "directional_airlocks"}},
+    ):
+        torch.save(damaged, bad)
+        with pytest.raises(ValueError, match="checkpoint config"):
+            run("incomplete", evaluate, checkpoint=bad, directional_airlocks=True, forward_progress=True)
+
+    for source, value in ((legacy, False), (direct, 1), (direct, None)):
+        config = source["config"].copy()
+        if value is None:
+            del config["forward_progress"]
+        else:
+            config["forward_progress"] = value
+        torch.save(source | {"config": config}, bad)
+        with pytest.raises(ValueError, match="forward progress settings differ"):
+            run("mismatch", evaluate, checkpoint=bad)
+
+    initial_path = tmp_path / "staged/initial.pt"
+    del initial["config"]["forward_progress"]
+    torch.save(initial, initial_path)
+    resumed["initial_sha256"] = fullgame_runner.file_hash(initial_path)
+    torch.save(resumed, tmp_path / "staged/checkpoint.pt")
+    with pytest.raises(ValueError, match="resume conditions changed: forward progress"):
+        run("staged", inherit, resume=True, episodes=5)

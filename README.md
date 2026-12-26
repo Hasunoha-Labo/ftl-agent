@@ -28,4 +28,4 @@ In experiment `c2-prod8`, the agent won **15 of 400 battles before training and 
 
 See the [evaluation code](learn/check2.py), [full-game scoring](learn/fullgame_score.py) and [published counts](https://github.com/Hasunoha-Labo/research/tree/main/ftl-agent).
 
-This snapshot comes from commit `3194e476` of 25 December 2026. It includes the Python environment interfaces, learning code and tests. Running live battles requires a separate game installation and native integration. Neither is included. The snapshot also omits game assets, recorded runs and trained weights, so the tests cannot reproduce the historical win rates.
+This snapshot comes from commit `0a61bcc` of 26 December 2026. It includes the Python environment interfaces, learning code and tests. Running live battles requires a separate game installation and native integration. Neither is included. The snapshot also omits game assets, recorded runs and trained weights, so the tests cannot reproduce the historical win rates.

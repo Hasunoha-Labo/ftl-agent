@@ -28,4 +28,4 @@ uv run --locked --group train python -m pytest -q tests_train/test_model.py test
 
 [戦闘の評価処理](learn/check2.py)、[ゲーム全体の採点処理](learn/fullgame_score.py)、[実験結果の集計](https://github.com/Hasunoha-Labo/research/blob/main/ftl-agent/README.ja.md)を公開しています。
 
-公開版は2026年12月25日のコミット `3194e476` をもとに、Pythonで書いた環境との接続部分、学習処理、テストを収めています。実際に戦闘を行うためのゲーム本体と専用の接続プログラムは別途必要です。ゲームの素材、プレイ記録、学習済みの重みも含まないため、上のテストで当時の勝率を再現することはできません。
+公開版は2026年12月26日のコミット `0a61bcc` をもとに、Pythonで書いた環境との接続部分、学習処理、テストを収めています。実際に戦闘を行うためのゲーム本体と専用の接続プログラムは別途必要です。ゲームの素材、プレイ記録、学習済みの重みも含まないため、上のテストで当時の勝率を再現することはできません。

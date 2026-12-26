@@ -147,6 +147,10 @@ candidate scores, and regularizes within-kind entropy on base candidate logits
 so neither cross-kind policy gradients nor entropy erode domain priors. Requires
 --survival-economy and --directional-airlocks; orthogonally composable with
 --loot-wait.
+
+--forward-progress (v19) uses full forward jump progress in Explore with the
+v16 exploration centers and routing gates. Requires --survival-economy and
+--directional-airlocks. Incompatible with --loot-wait and --action-score.
 """
 
 import argparse
@@ -457,6 +461,9 @@ def _check_prereq_false(flag_name, prereqs, resuming):
             raise ValueError(f"{flag_name} requires {msg}")
 
 
+_SURVIVAL_ECONOMY_EXTENSIONS = ("loot_wait", "action_score", "forward_progress")
+
+
 def _check_safety_arch_flags(args, resuming, split):
     crew_survival = getattr(args, "crew_survival", None)
     if crew_survival is not None and type(crew_survival) is not bool:
@@ -608,12 +615,15 @@ def _check_safety_arch_flags(args, resuming, split):
             ),
             resuming,
         )
-    loot_wait = getattr(args, "loot_wait", None)
-    if loot_wait is not None and type(loot_wait) is not bool:
-        raise ValueError("--loot-wait requires a boolean")
-    if loot_wait is True:
+    for field in _SURVIVAL_ECONOMY_EXTENSIONS:
+        requested = getattr(args, field, None)
+        flag = f"--{field.replace('_', '-')}"
+        if requested is not None and type(requested) is not bool:
+            raise ValueError(f"{flag} requires a boolean")
+        if not requested:
+            continue
         _check_prereq_false(
-            "--loot-wait",
+            flag,
             (
                 (
                     "split critic",
@@ -655,53 +665,10 @@ def _check_safety_arch_flags(args, resuming, split):
             ),
             resuming,
         )
-    action_score = getattr(args, "action_score", None)
-    if action_score is not None and type(action_score) is not bool:
-        raise ValueError("--action-score requires a boolean")
-    if action_score is True:
-        _check_prereq_false(
-            "--action-score",
-            (
-                (
-                    "split critic",
-                    split,
-                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
-                    "--bounded-safety, --atmosphere-safety, --crew-survival and --split-critic",
-                ),
-                (
-                    "crew survival",
-                    crew_survival,
-                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
-                    "--bounded-safety, --atmosphere-safety and --crew-survival",
-                ),
-                (
-                    "atmosphere safety",
-                    atmosphere_safety,
-                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness, "
-                    "--bounded-safety and --atmosphere-safety",
-                ),
-                (
-                    "bounded safety",
-                    bounded_safety,
-                    "--survival-economy, --fleet-safe-routing, --tactical-routing, --combat-readiness "
-                    "and --bounded-safety",
-                ),
-                (
-                    "combat readiness",
-                    combat_readiness,
-                    "--survival-economy, --fleet-safe-routing, --tactical-routing and --combat-readiness",
-                ),
-                (
-                    "tactical routing",
-                    tactical_routing,
-                    "--survival-economy, --fleet-safe-routing and --tactical-routing",
-                ),
-                ("fleet safe routing", fleet_safe_routing, "--survival-economy and --fleet-safe-routing"),
-                ("survival economy", survival_economy, "--survival-economy"),
-                ("directional airlocks", args.directional_airlocks, "--directional-airlocks"),
-            ),
-            resuming,
-        )
+    if getattr(args, "forward_progress", None) and (
+        getattr(args, "loot_wait", None) or getattr(args, "action_score", None)
+    ):
+        raise ValueError("--forward-progress is incompatible with --loot-wait and --action-score")
 
 
 def _check_split_settlement_flags(args, resuming):
@@ -943,8 +910,7 @@ _BOOL_ARCH_FIELDS = (
     "tactical_routing",
     "fleet_safe_routing",
     "survival_economy",
-    "loot_wait",
-    "action_score",
+    *_SURVIVAL_ECONOMY_EXTENSIONS,
 )
 _STRICT_CONFIG_ARCH_FIELDS = (
     "repair_crew",
@@ -958,8 +924,7 @@ _STRICT_CONFIG_ARCH_FIELDS = (
     "tactical_routing",
     "fleet_safe_routing",
     "survival_economy",
-    "loot_wait",
-    "action_score",
+    *_SURVIVAL_ECONOMY_EXTENSIONS,
 )
 _ARCH_FIELDS = (
     "room_links",
@@ -980,6 +945,9 @@ def _check_config_model_feature(source, net, field, *, where="checkpoint"):
 
 
 def _configure_architecture(args, net, payload, config, *, priors=None):
+    archive = bool(payload.keys() - {"model", "provenance"})
+    if net.forward_progress and archive and payload.get("config", {}).get("directional_airlocks") is not True:
+        raise ValueError("forward progress run requires a checkpoint config with directional airlocks")
     for field, add in (
         ("room_links", net.add_room_links),
         ("route_distance", net.add_route_distance),
@@ -996,6 +964,7 @@ def _configure_architecture(args, net, payload, config, *, priors=None):
         ("survival_economy", net.add_survival_economy),
         ("loot_wait", net.add_loot_wait),
         ("action_score", net.add_action_score),
+        ("forward_progress", net.add_forward_progress),
     ):
         label = field.replace("_", " ")
         requested = getattr(args, field, None)
@@ -1004,7 +973,7 @@ def _configure_architecture(args, net, payload, config, *, priors=None):
             _check_config_model_feature(payload["config"], net, field, where="checkpoint")
         if requested and not enabled:
             # A run archive is never an architecture conversion source, even at step zero.
-            if payload.keys() - {"model", "provenance"}:
+            if archive:
                 raise ValueError(f"{label} requires a fresh start or bare initial weights")
             if field != "room_links" and args.mode != "train" and not args.dry_run:
                 raise ValueError(f"enable {label} only in training or a looking --dry-run")
@@ -1030,21 +999,7 @@ def _restore_run(original, runs, state, progress, config, *, schema, bundle):
     if initial.get("directional_airlocks") is not old.get("directional_airlocks"):
         raise ValueError("resume conditions changed: directional airlocks")
     for field in (
-        "room_links",
-        "route_distance",
-        "repair_crew",
-        "center_rooms",
-        "oxygen_response",
-        "split_critic",
-        "crew_survival",
-        "atmosphere_safety",
-        "bounded_safety",
-        "combat_readiness",
-        "tactical_routing",
-        "fleet_safe_routing",
-        "survival_economy",
-        "loot_wait",
-        "action_score",
+        *_ARCH_FIELDS,
         "stow_guard",
         "power_guard",
         "zero_actor_baseline",
@@ -1077,8 +1032,7 @@ def _restore_run(original, runs, state, progress, config, *, schema, bundle):
         "readout",
         "two_stage",
         "burning_sound_id",
-        "loot_wait",
-        "action_score",
+        *_SURVIVAL_ECONOMY_EXTENSIONS,
         "score_bound",
     ):
         if not _strict_field_equal(initial_model.get(key), progress_model.get(key)) or (key in initial_model) != (
@@ -1288,8 +1242,10 @@ def _require_split_critic(config, net):
                 and n.fleet_safe_routing
             ),
         ),
+    )
+    arch_chain += tuple(
         (
-            "loot_wait",
+            key,
             (
                 "--survival-economy",
                 "--fleet-safe-routing",
@@ -1310,30 +1266,8 @@ def _require_split_critic(config, net):
                 and n.fleet_safe_routing
                 and n.survival_economy
             ),
-        ),
-        (
-            "action_score",
-            (
-                "--survival-economy",
-                "--fleet-safe-routing",
-                "--tactical-routing",
-                "--combat-readiness",
-                "--bounded-safety",
-                "--atmosphere-safety",
-                "--crew-survival",
-                "--split-critic",
-            ),
-            lambda n: (
-                n.split_critic
-                and n.crew_survival is not None
-                and n.atmosphere_safety is not None
-                and n.bounded_safety
-                and n.combat_readiness
-                and n.tactical_routing
-                and n.fleet_safe_routing
-                and n.survival_economy
-            ),
-        ),
+        )
+        for key in _SURVIVAL_ECONOMY_EXTENSIONS
     )
     for key, reqs, ok in arch_chain:
         if config.get(key):
@@ -1817,6 +1751,12 @@ def main(argv=None):
         help="add v18 zero-initialized per-action-kind bounded candidate scoring (2.5*tanh centered per kind) "
         "decoupled from Stage-1 kind deltas (requires --survival-economy and --directional-airlocks, "
         "orthogonally composable with --loot-wait, default: inherit or off)",
+    )
+    parser.add_argument(
+        "--forward-progress",
+        action=argparse.BooleanOptionalAction,
+        help="use full forward jump progress in Explore on v16 (requires --survival-economy and "
+        "--directional-airlocks, excludes --loot-wait and --action-score, default: inherit or off)",
     )
     parser.add_argument(
         "--directional-airlocks",

@@ -725,6 +725,7 @@ class Net(nn.Module):
         self.action_score = False
         self.action_score_head = None
         self.score_bound = None
+        self.forward_progress = False
         if static_features:
             table = (
                 torch.zeros(schema.names, static_features) if priors is None else torch.from_numpy(priors.matrix.copy())
@@ -988,8 +989,16 @@ class Net(nn.Module):
             nn.init.constant_(self.explore_routing.bias[1], math.log(4))
         self.survival_economy = True
 
+    def add_forward_progress(self):
+        """Use unscaled forward jump progress with the v16 routing heads and gates."""
+        if not self.survival_economy or self.loot_wait or self.action_score or self.forward_progress:
+            raise ValueError("forward progress requires survival economy v16 and can only be added once")
+        self.forward_progress = True
+
     def add_loot_wait(self):
         """Enable v17 fixed -log(32) post-kill map-open/departure shift without adding parameters or RNG draws."""
+        if self.forward_progress:
+            raise ValueError("loot wait is incompatible with forward progress")
         if not self.survival_economy or self.loot_wait:
             raise ValueError("loot wait requires survival economy and can only be added once")
         required_acts = {"open_map", "open_sector_map", "jump", "next_sector"}
@@ -1015,6 +1024,8 @@ class Net(nn.Module):
 
     def add_action_score(self):
         """Replace shared candidate output with zero-init per-kind bounded scoring, with no RNG draws."""
+        if self.forward_progress:
+            raise ValueError("action score is incompatible with forward progress")
         if not self.survival_economy or self.action_score:
             raise ValueError("action score requires survival economy and can only be added once")
         if (
@@ -1233,7 +1244,9 @@ class Net(nn.Module):
         dtype = seen.exit_jump_progress.dtype
         if self.survival_economy:
             routing_active = non_combat
-            exit_progress = seen.survival_exit_jump_progress * routing_active.unsqueeze(-1)
+            # Both features use _fleet_safe_route. Only v16's positive Explore progress is scaled by 0.25.
+            progress = seen.fleet_safe_exit_jump_progress if self.forward_progress else seen.survival_exit_jump_progress
+            exit_progress = progress * routing_active.unsqueeze(-1)
             at_exit = seen.survival_at_exit * routing_active
             explore_sig = seen.survival_explore_signals * routing_active.unsqueeze(-1).unsqueeze(-1)
             fleet_avoid_sig = seen.survival_fleet_avoid_signals * routing_active.unsqueeze(-1)
@@ -1811,6 +1824,7 @@ LOOT_WAIT_VERSION = 17  # Survival-economy networks with fixed -log(32) post-kil
 ACTION_SCORE_VERSION = (
     18  # Survival-economy networks with per-kind bounded candidate scoring decoupled from kind deltas.
 )
+FORWARD_PROGRESS_VERSION = 19  # Survival-economy networks with full forward progress in Explore.
 
 
 def checkpoint(net):
@@ -1846,6 +1860,10 @@ def checkpoint(net):
         version = LOOT_WAIT_VERSION
     if net.action_score:
         version = ACTION_SCORE_VERSION
+    if net.forward_progress is not False:
+        if version != SURVIVAL_ECONOMY_VERSION or net.forward_progress is not True:
+            raise ValueError("invalid forward progress configuration")
+        version = FORWARD_PROGRESS_VERSION
     return {
         "version": version,
         **({"room_links": True} if net.room_links is not None else {}),
@@ -1863,6 +1881,7 @@ def checkpoint(net):
         **({"survival_economy": True} if net.survival_economy else {}),
         **({"loot_wait": True} if net.loot_wait else {}),
         **({"action_score": True, "score_bound": net.score_bound} if net.action_score else {}),
+        **({"forward_progress": True} if net.forward_progress else {}),
         "schema_digest": net.schema.digest(),
         "bundle_id": net.schema.bundle,
         "matrix_sha256": digest,
@@ -1890,6 +1909,11 @@ _FEATURE_VERSIONS = (
 
 
 def _parse_checkpoint_features(payload, version):
+    forward_progress = version == FORWARD_PROGRESS_VERSION
+    if ("forward_progress" in payload) != forward_progress or (
+        forward_progress and payload["forward_progress"] is not True
+    ):
+        raise ValueError("checkpoint schema mismatch: forward progress")
     action_score = version == ACTION_SCORE_VERSION
     if (
         ("action_score" in payload) != action_score
@@ -1912,7 +1936,7 @@ def _parse_checkpoint_features(payload, version):
         loot_wait = version == LOOT_WAIT_VERSION
         if ("loot_wait" in payload) != loot_wait or (loot_wait and payload["loot_wait"] is not True):
             raise ValueError("checkpoint schema mismatch: loot wait")
-    survival_econ = version == SURVIVAL_ECONOMY_VERSION or loot_wait or action_score
+    survival_econ = version == SURVIVAL_ECONOMY_VERSION or loot_wait or action_score or forward_progress
     if ("survival_economy" in payload) != survival_econ or (survival_econ and payload["survival_economy"] is not True):
         raise ValueError("checkpoint schema mismatch: survival economy")
     fleet_safe = version == FLEET_SAFE_ROUTING_VERSION or survival_econ
@@ -1939,6 +1963,7 @@ def _parse_checkpoint_features(payload, version):
     ):
         raise ValueError("checkpoint schema mismatch: bounded safety")
     enabled = {
+        "forward_progress": forward_progress,
         "action_score": action_score,
         "loot_wait": loot_wait,
         "survival_economy": survival_econ,
@@ -1996,6 +2021,7 @@ def restore(payload, schema, *, priors=None):
         SURVIVAL_ECONOMY_VERSION,
         LOOT_WAIT_VERSION,
         ACTION_SCORE_VERSION,
+        FORWARD_PROGRESS_VERSION,
     )
     if type(version) is not int or version not in versions:
         raise ValueError("checkpoint schema mismatch")
@@ -2061,6 +2087,8 @@ def restore(payload, schema, *, priors=None):
         net.add_loot_wait()
     if enabled["action_score"]:
         net.add_action_score()
+    if enabled["forward_progress"]:
+        net.add_forward_progress()
     net.load_state_dict(payload["state_dict"], strict=True)
     _verify_restored_table(net, payload["matrix_sha256"])
     if version >= SURVIVAL_ECONOMY_VERSION:
